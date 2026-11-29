@@ -335,6 +335,38 @@ bool sawWritabilityTransition(const std::vector<DeviceParameterChange>& changes,
     return false;
 }
 
+/**
+ * @brief Queues a burst of Root invalidations, the way a write and a live start and stop do.
+ * @note Each call refreshes the acquisition capabilities under the camera's feature lock before it
+ *       dispatches, so the calls run on their own threads: sequential calls would wait for the
+ *       observer's reads and never build a backlog.
+ */
+void queueRootBacklog(Camera& camera, const int count)
+{
+    std::vector<std::thread> callers;
+    callers.reserve(std::size_t(count));
+    for (int index = 0; index < count; ++index)
+        callers.emplace_back([&camera] { camera.notifyFeaturesChanged(); });
+    for (auto& caller : callers) caller.join();
+}
+
+/**
+ * @brief Counts nonwaiting feature admissions that found the feature lock held.
+ * @note Only the change observer holds it for any length of time once the callers above are
+ *       joined, so a busy admission means the observer is still reading.
+ */
+int busyAdmissions(Camera& camera, const int probes, const int spacingMs)
+{
+    int busyCount = 0;
+    for (int probe = 0; probe < probes; ++probe) {
+        bool busy = false;
+        camera.accessFeatures([](GenApi::INodeMap&, std::uint64_t) {}, &busy);
+        if (busy) ++busyCount;
+        std::this_thread::sleep_for(std::chrono::milliseconds(spacingMs));
+    }
+    return busyCount;
+}
+
 } // namespace
 
 class CameraParameterControlTests : public QObject {
@@ -1563,6 +1595,99 @@ private slots:
                 [](DeviceParameterResult) {}).error, DeviceParameterError::None);
             camera->close();
         }
+        system.removeCamera(camera);
+    }
+    /**
+     * A taken batch of Root invalidations must stop once its last subscription is released: the
+     * observer ends the full read in progress, drops the rest and emits nothing more. The test
+     * detects a worker that keeps reading by its hold on the feature lock; on the fixed observer
+     * it is idle after one bounded wind-down, and a worker that still reads the backlog shows as
+     * busy admissions throughout the window.
+     */
+    void releasingTheLastSubscriptionStopsQueuedRootObservations() {
+        qputenv("PYLON_CAMEMU", "1");
+        auto& system = *_system;
+        const auto emulator = findEmulator(system);
+        if (emulator.empty()) QSKIP("The pylon camera emulator is not installed.");
+        auto* camera = system.addCamera(); QVERIFY(camera);
+        {
+            CameraSourceController controller(camera);
+            auto* capability = qobject_cast<IDeviceParameterControl*>(&controller);
+            QVERIFY(capability);
+            QVERIFY(camera->open(emulator));
+            std::vector<DeviceParameterDescriptor> inventory;
+            QElapsedTimer inventoryTimer;
+            inventoryTimer.start();
+            QVERIFY(controller.parameters(&inventory).error == DeviceParameterError::None);
+            const auto inventoryMs = inventoryTimer.elapsed();
+            QVERIFY(!inventory.empty());
+            const auto connectionId = inventory.front().target.connectionId;
+            ChangeCollector collector;
+            QCOMPARE(capability->requestParameterChanges(connectionId, "watch-release",
+                collector.listener()).error, DeviceParameterError::None);
+            QVERIFY(collector.waitFor(1, 5000));
+
+            queueRootBacklog(*camera, 128);
+            auto released = std::make_shared<std::promise<DeviceParameterResult>>();
+            auto releasedFuture = released->get_future();
+            QCOMPARE(capability->releaseParameterChanges(connectionId, "watch-release",
+                [released](DeviceParameterResult value) { released->set_value(std::move(value)); }).error,
+                DeviceParameterError::None);
+            QVERIFY(releasedFuture.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+            QCOMPARE(releasedFuture.get().error, DeviceParameterError::None);
+            const auto delivered = collector.size();
+
+            // One read in progress may finish its current node batch; everything after is dropped.
+            QTest::qWait(int(2 * inventoryMs + 150));
+            const int busy = busyAdmissions(*camera, 100, 5);
+            QVERIFY2(busy <= 5, qPrintable(QStringLiteral(
+                "The observer kept reading after the last subscription left: %1 of 100 probes were busy "
+                "(one full inventory takes %2 ms).").arg(busy).arg(inventoryMs)));
+            QCOMPARE(collector.size(), delivered);
+            camera->close();
+        }
+        system.removeCamera(camera);
+    }
+    /**
+     * Destroying the controller while a Root backlog is queued must not wait for the backlog. A
+     * session close ends in this destructor, and a host that does not get its close response in
+     * time terminates the worker.
+     */
+    void destroyingTheControllerDuringQueuedRootObservationsEndsPromptly() {
+        qputenv("PYLON_CAMEMU", "1");
+        auto& system = *_system;
+        const auto emulator = findEmulator(system);
+        if (emulator.empty()) QSKIP("The pylon camera emulator is not installed.");
+        auto* camera = system.addCamera(); QVERIFY(camera);
+        qint64 inventoryMs = 0;
+        qint64 destroyMs = 0;
+        {
+            auto controller = std::make_unique<CameraSourceController>(camera);
+            auto* capability = qobject_cast<IDeviceParameterControl*>(controller.get());
+            QVERIFY(capability);
+            QVERIFY(camera->open(emulator));
+            std::vector<DeviceParameterDescriptor> inventory;
+            QElapsedTimer inventoryTimer;
+            inventoryTimer.start();
+            QVERIFY(controller->parameters(&inventory).error == DeviceParameterError::None);
+            inventoryMs = inventoryTimer.elapsed();
+            QVERIFY(!inventory.empty());
+            const auto connectionId = inventory.front().target.connectionId;
+            ChangeCollector collector;
+            QCOMPARE(capability->requestParameterChanges(connectionId, "watch-destroy",
+                collector.listener()).error, DeviceParameterError::None);
+            QVERIFY(collector.waitFor(1, 5000));
+
+            queueRootBacklog(*camera, 128);
+            QElapsedTimer destroyTimer;
+            destroyTimer.start();
+            controller.reset();
+            destroyMs = destroyTimer.elapsed();
+        }
+        QVERIFY2(destroyMs < 2 * inventoryMs + 1500, qPrintable(QStringLiteral(
+            "Destroying the controller took %1 ms with a queued Root backlog (one full inventory "
+            "takes %2 ms).").arg(destroyMs).arg(inventoryMs)));
+        camera->close();
         system.removeCamera(camera);
     }
     void emulatedSingleAndLiveFollowAcquisitionMode() {

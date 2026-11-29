@@ -27,6 +27,54 @@ struct PylonRangeRejection;
 
 Q_DECLARE_LOGGING_CATEGORY(cameraSourceDiagnosticLog)
 
+/**
+ * @brief Lets a controller wait for SDK callbacks that already copied its registration.
+ * @note The camera dispatches a callback outside its registry mutex, so deregistration alone cannot
+ *       stop a copy that is about to run. A callback enters the fence before it touches the
+ *       controller and leaves it afterwards; closing refuses later entries and waits for the ones
+ *       in flight. No lock is held while the callback body runs.
+ */
+class CameraCallbackFence {
+public:
+    /** @brief Scope guard of one entry; it is false when the fence is closed. */
+    class Entry {
+    public:
+        explicit Entry(CameraCallbackFence& fence) : _fence(fence), _entered(fence.enter()) {}
+        ~Entry() { if (_entered) _fence.leave(); }
+        Entry(const Entry&) = delete;
+        Entry& operator=(const Entry&) = delete;
+        explicit operator bool() const noexcept { return _entered; }
+    private:
+        CameraCallbackFence& _fence;
+        bool _entered;
+    };
+    /** @brief Refuses new entries and blocks until every entered callback has left. */
+    void close() {
+        std::unique_lock<std::mutex> lock(_mutex);
+        _closed = true;
+        _idle.wait(lock, [this] { return _inFlight == 0; });
+    }
+private:
+    bool enter() {
+        std::lock_guard<std::mutex> lock(_mutex);
+        if (_closed) return false;
+        ++_inFlight;
+        return true;
+    }
+    void leave() {
+        bool idle = false;
+        {
+            std::lock_guard<std::mutex> lock(_mutex);
+            idle = --_inFlight == 0;
+        }
+        if (idle) _idle.notify_all();
+    }
+    std::mutex _mutex;
+    std::condition_variable _idle;
+    std::size_t _inFlight = 0;
+    bool _closed = false;
+};
+
 class CameraSourceController : public AbstractSourceController, public IDeviceParameterControl, public IDeviceConnectionControl,
                                public IFrameContextClient {
     Q_OBJECT
@@ -128,8 +176,17 @@ private:
     void enqueueParameterChange(const std::string& nodeName);
     /** @brief Wakes the change thread with the disconnected terminal state. */
     void enqueueParameterConnectionLost(const std::string& message);
-    /** @brief Builds one full inventory copy under the camera feature locks. */
+    /** @brief Builds one full inventory copy under the camera feature locks.
+     *  @return false when the camera is unavailable or the batch was cancelled; a caller tells the
+     *          two apart with `changeBatchCancelled()` and reports a failure only for the first.
+     */
     bool observeParameterInventory(std::vector<DeviceParameterDescriptor>* output);
+    /** @brief Reports whether the owner is closing the observer, reading the flags with acquire order. */
+    bool changeWorkerStopped() const noexcept;
+    /** @brief Reports whether the observer is stopping or no subscription remains to receive its work. */
+    bool changeBatchCancelled();
+    /** @brief Nonwaiting emptiness probe for callers that already hold the camera feature locks. */
+    bool parameterSubscriptionsEmptyNoWait();
     /** @brief Delivers every queued message; the caller is the delivery thread. */
     void deliverParameterChanges();
     /** @brief Runs lifecycle work on the same bounded workers and delivers it exactly once. */
@@ -173,7 +230,8 @@ private:
     std::thread _changeThread;
     std::mutex _changeMutex;
     std::condition_variable _changeCondition;
-    bool _changeStopping = false;
+    /** @brief Written under `_changeMutex` so the wait predicate stays exact; the observer also reads it unlocked. */
+    std::atomic<bool> _changeStopping{false};
     bool _connectionLost = false;
     std::string _connectionLostMessage;
     std::deque<std::string> _pendingChangeNames;
@@ -186,6 +244,9 @@ private:
     std::mutex _parameterSubscriptionMutex;
     std::map<std::string, std::shared_ptr<ParameterSubscription>> _parameterSubscriptions;
     Camera::CallbackId _nodeCallbackId = 0;
+    /** @brief Shared with the registered callbacks so a stale copy never reaches a destroyed controller. */
+    std::shared_ptr<CameraCallbackFence> _nodeCallbackFence = std::make_shared<CameraCallbackFence>();
+    std::shared_ptr<CameraCallbackFence> _statusCallbackFence = std::make_shared<CameraCallbackFence>();
 
     Camera* _camera;
     InitialTargetsPolicy _initialTargetsPolicy = InitialTargetsPolicy::Cached;

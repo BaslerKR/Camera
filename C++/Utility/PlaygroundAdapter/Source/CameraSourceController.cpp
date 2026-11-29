@@ -242,7 +242,13 @@ void CameraSourceController::registerCallbacks() {
     if (!_camera) return;
 
     // 1. Status callback
-    _statusCallbackId = _camera->registerStatusCallback([this](Camera::Status status, bool on) {
+    // The camera dispatches a callback from a copy taken outside its registry mutex, so a
+    // deregistration does not stop a copy that already started. Each callback enters its fence
+    // first, and the destructor closes the fence after deregistering.
+    _statusCallbackId = _camera->registerStatusCallback([this, fence = _statusCallbackFence](
+                                                            Camera::Status status, bool on) {
+        const CameraCallbackFence::Entry entry(*fence);
+        if (!entry) return;
         if (status == Camera::GrabbingStatus) {
             _isGrabbing = on;
             // Acquisition start/stop re-observes writability, because the device locks
@@ -254,9 +260,10 @@ void CameraSourceController::registerCallbacks() {
         }
     });
     _nodeCallbackId = _camera->registerNodeUpdatedCallback(
-        [this](const std::string& nodeName) { enqueueParameterChange(nodeName); });
-
-
+        [this, fence = _nodeCallbackFence](const std::string& nodeName) {
+            const CameraCallbackFence::Entry entry(*fence);
+            if (entry) enqueueParameterChange(nodeName);
+        });
 }
 
 void CameraSourceController::deregisterCallbacks() {
@@ -272,6 +279,10 @@ void CameraSourceController::deregisterCallbacks() {
         _camera->deregisterStatusCallback(_statusCallbackId);
         _statusCallbackId = 0;
     }
+    // Both registrations are gone; wait for the copies that were already running so none outlives
+    // this controller. Nothing here holds a lock a callback needs.
+    _nodeCallbackFence->close();
+    _statusCallbackFence->close();
 }
 
 bool CameraSourceController::supports3D() const {

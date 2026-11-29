@@ -476,7 +476,9 @@ void CameraSourceController::startChangeWorker() {
 void CameraSourceController::stopChangeWorker() {
     {
         std::lock_guard<std::mutex> lock(_changeMutex);
-        _changeStopping = true;
+        // The observer reads the flag without this mutex to cancel its batch; the mutex only keeps
+        // the wait predicate exact.
+        _changeStopping.store(true, std::memory_order_release);
         _pendingChangeNames.clear();
         _pendingSnapshotIds.clear();
     }
@@ -556,11 +558,30 @@ void CameraSourceController::enqueueParameterConnectionLost(const std::string& m
     _changeCondition.notify_one();
 }
 
+bool CameraSourceController::changeWorkerStopped() const noexcept {
+    return _changeStopping.load(std::memory_order_acquire)
+        || _parameterClosing.load(std::memory_order_acquire);
+}
+
+bool CameraSourceController::parameterSubscriptionsEmptyNoWait() {
+    // A contended mutex means a subscription change is in progress; treat it as not empty and let
+    // the next probe decide, so the caller never waits while it holds the camera feature locks.
+    std::unique_lock<std::mutex> lock(_parameterSubscriptionMutex, std::try_to_lock);
+    return lock.owns_lock() && _parameterSubscriptions.empty();
+}
+
+bool CameraSourceController::changeBatchCancelled() {
+    if (changeWorkerStopped()) return true;
+    std::lock_guard<std::mutex> lock(_parameterSubscriptionMutex);
+    return _parameterSubscriptions.empty();
+}
+
 bool CameraSourceController::observeParameterInventory(std::vector<DeviceParameterDescriptor>* output) {
     if (!output || !_camera) return false;
     std::vector<DeviceParameterDescriptor> copied;
     for (;;) {
         bool busy = false;
+        bool cancelled = false;
         {
             // The barrier keeps API feature work and connection changes from turning a
             // concurrent observation into a Busy refusal.
@@ -569,9 +590,22 @@ bool CameraSourceController::observeParameterInventory(std::vector<DeviceParamet
                 if (_camera->accessFeatures([&](GenApi::INodeMap& map, std::uint64_t generation) {
                     GenApi::NodeList_t nodes;
                     map.GetNodes(nodes);
-                    for (auto* node : nodes)
+                    std::size_t visited = 0;
+                    for (auto* node : nodes) {
+                        // A full read on a slow transport takes long; stop it once the owner is
+                        // closing or the last subscriber has left, instead of finishing a copy
+                        // nobody receives. The emptiness probe is sampled and never waits.
+                        if (changeWorkerStopped()
+                            || ((++visited & 31U) == 0U && parameterSubscriptionsEmptyNoWait())) {
+                            cancelled = true;
+                            return;
+                        }
                         if (supported(node)) copied.push_back(observeParameter(node, generation));
-                }, &busy)) break;
+                    }
+                }, &busy)) {
+                    if (cancelled) return false;
+                    break;
+                }
             } catch (const Pylon::GenericException&) {
                 return false;
             } catch (const std::exception&) {
@@ -581,7 +615,7 @@ bool CameraSourceController::observeParameterInventory(std::vector<DeviceParamet
             }
         }
         // Lifecycle work keeps its Busy admission; the observer retries without the barrier.
-        if (!busy || _parameterClosing) return false;
+        if (!busy || changeBatchCancelled()) return false;
         std::this_thread::sleep_for(std::chrono::milliseconds(2));
     }
     std::sort(copied.begin(), copied.end(),
@@ -628,10 +662,15 @@ void CameraSourceController::changeWorkerLoop() {
 
 void CameraSourceController::processParameterChanges(const std::deque<std::string>& names,
     const std::vector<std::string>& snapshotIds) {
-    {
-        std::lock_guard<std::mutex> lock(_parameterSubscriptionMutex);
-        if (_parameterSubscriptions.empty()) return;
-    }
+    // A cancelled batch emits nothing. Dropped names are safe: a stopped controller delivers no
+    // more, and a subscription added later waits for its own snapshot, which observes the full
+    // inventory after everything dropped here.
+    if (changeBatchCancelled()) return;
+    // One full observation serves the snapshot, a Root entry and a resync of this batch. Reuse is
+    // valid only while no per-name observation has run after it, which holds whenever the batch
+    // has a Root entry because that entry replaces every per-name observation.
+    std::vector<DeviceParameterDescriptor> inventory;
+    bool inventoryObserved = false;
     // Snapshots are observed before the per-event deltas below, so a delta can never be
     // older than the snapshot it follows.
     if (!snapshotIds.empty()) {
@@ -646,12 +685,14 @@ void CameraSourceController::processParameterChanges(const std::deque<std::strin
             }
         }
         if (!snapshots.empty()) {
-            std::vector<DeviceParameterDescriptor> inventory;
             if (!observeParameterInventory(&inventory)) {
+                if (changeBatchCancelled()) return;
                 endParameterSubscriptions(DeviceParameterError::Disconnected,
                     "The camera disconnected while building a parameter snapshot.");
                 return;
             }
+            inventoryObserved = true;
+            if (changeWorkerStopped()) return;
             std::uint64_t revision = 0;
             for (const auto& descriptor : inventory)
                 revision = std::max(revision, descriptor.revision);
@@ -679,6 +720,8 @@ void CameraSourceController::processParameterChanges(const std::deque<std::strin
     const auto emitObservation = [&](const bool full,
         const std::map<std::string, DeviceParameterDescriptor>& observed,
         const std::set<std::string>& missing) {
+        // A stopped controller queues nothing more; the delivery thread may still be draining.
+        if (changeWorkerStopped()) return;
         std::lock_guard<std::mutex> lock(_parameterSubscriptionMutex);
         for (auto& entry : _parameterSubscriptions) {
             const auto& subscription = entry.second;
@@ -747,13 +790,26 @@ void CameraSourceController::processParameterChanges(const std::deque<std::strin
             if (overflowed) resync.push_back(entry.first);
         }
     };
+    // A Root entry invalidates every node, so its one full observation also covers every other
+    // name of this batch: they were all queued before the batch was taken and the observation
+    // reads the current state. Observing them again would only repeat the same reads. A batch
+    // without Root keeps one observation per name, in queue order.
+    const bool hasRoot = std::find(names.begin(), names.end(), "Root") != names.end();
+    bool rootObserved = false;
     for (const auto& name : names) {
+        if (hasRoot && (name != "Root" || rootObserved)) continue;
+        // Stop between observations once the owner closes or the last subscriber has left.
+        if (changeBatchCancelled()) return;
         if (name == "Root") {
-            std::vector<DeviceParameterDescriptor> inventory;
-            if (!observeParameterInventory(&inventory)) {
-                enqueueParameterConnectionLost(
-                    "The camera disconnected while observing parameter changes.");
-                return;
+            rootObserved = true;
+            if (!inventoryObserved) {
+                if (!observeParameterInventory(&inventory)) {
+                    if (changeBatchCancelled()) return;
+                    enqueueParameterConnectionLost(
+                        "The camera disconnected while observing parameter changes.");
+                    return;
+                }
+                inventoryObserved = true;
             }
             std::map<std::string, DeviceParameterDescriptor> observed;
             for (const auto& descriptor : inventory)
@@ -795,11 +851,12 @@ void CameraSourceController::processParameterChanges(const std::deque<std::strin
                     }
                 }
                 if (!busy) {
+                    if (changeBatchCancelled()) return;
                     enqueueParameterConnectionLost(
                         "The camera disconnected while observing parameter changes.");
                     return;
                 }
-                if (_parameterClosing) return;
+                if (changeBatchCancelled()) return;
                 std::this_thread::sleep_for(std::chrono::milliseconds(2));
             }
             if (!found) missing.insert(name);
@@ -807,12 +864,15 @@ void CameraSourceController::processParameterChanges(const std::deque<std::strin
         }
     }
     if (!resync.empty()) {
-        std::vector<DeviceParameterDescriptor> inventory;
-        if (!observeParameterInventory(&inventory)) {
+        // A Root batch observed nothing per name, so its inventory is at least as new as every delta
+        // it queued; any other batch observed names after its last full read and needs a new one.
+        if (!hasRoot && !observeParameterInventory(&inventory)) {
+            if (changeBatchCancelled()) return;
             endParameterSubscriptions(DeviceParameterError::Disconnected,
                 "The camera disconnected while resynchronizing parameter changes.");
             return;
         }
+        if (changeWorkerStopped()) return;
         std::uint64_t revision = 0;
         for (const auto& descriptor : inventory)
             revision = std::max(revision, descriptor.revision);
