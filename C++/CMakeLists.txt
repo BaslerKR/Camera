@@ -493,7 +493,7 @@ if(CAMERA_BUILD_PLAYGROUND_PLUGIN)
         # case opens and closes its own camera, which costs about 26 s, and several cases assert the
         # open, claim and destruction lifecycle themselves, so the cases cannot share one opened
         # camera. The cases run as three CTest entries over disjoint slot lists, each well inside the
-        # timeout (measured about 160 s, 107 s and 107 s). initTestCase and cleanupTestCase run in
+        # timeout (about 160 s, 107 s and 160 s from the measured 26 s per emulator case). initTestCase and cleanupTestCase run in
         # every entry. The union of the lists must equal every slot of the test class: the check below
         # fails the configure when a slot is missing from, or listed twice in, the entries.
         set(CAMERA_PARAMETER_CONTROL_TESTS_TARGETS_AND_CONNECTIONS
@@ -524,6 +524,8 @@ if(CAMERA_BUILD_PLAYGROUND_PLUGIN)
         set(CAMERA_PARAMETER_CONTROL_TESTS_ACQUISITION_AND_CANCELLATION
             releasingTheLastSubscriptionStopsQueuedRootObservations
             destroyingTheControllerDuringQueuedRootObservationsEndsPromptly
+            releasingTheLastSubscriptionDropsTheRestOfAPerNameBatch
+            newSubscriptionDuringACancelledReadStillGetsItsSnapshot
             emulatedSingleAndLiveFollowAcquisitionMode
         )
         set(_parameter_control_source

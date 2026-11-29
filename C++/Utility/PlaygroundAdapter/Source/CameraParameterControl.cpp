@@ -576,8 +576,9 @@ bool CameraSourceController::changeBatchCancelled() {
     return _parameterSubscriptions.empty();
 }
 
-bool CameraSourceController::observeParameterInventory(std::vector<DeviceParameterDescriptor>* output) {
-    if (!output || !_camera) return false;
+CameraSourceController::InventoryObservation CameraSourceController::observeParameterInventory(
+    std::vector<DeviceParameterDescriptor>* output) {
+    if (!output || !_camera) return InventoryObservation::Unavailable;
     std::vector<DeviceParameterDescriptor> copied;
     for (;;) {
         bool busy = false;
@@ -590,6 +591,7 @@ bool CameraSourceController::observeParameterInventory(std::vector<DeviceParamet
                 if (_camera->accessFeatures([&](GenApi::INodeMap& map, std::uint64_t generation) {
                     GenApi::NodeList_t nodes;
                     map.GetNodes(nodes);
+                    notifyChangeProbe(ChangeProbe::ReadStarted);
                     std::size_t visited = 0;
                     for (auto* node : nodes) {
                         // A full read on a slow transport takes long; stop it once the owner is
@@ -598,30 +600,36 @@ bool CameraSourceController::observeParameterInventory(std::vector<DeviceParamet
                         if (changeWorkerStopped()
                             || ((++visited & 31U) == 0U && parameterSubscriptionsEmptyNoWait())) {
                             cancelled = true;
+                            notifyChangeProbe(ChangeProbe::ReadCancelled);
                             return;
                         }
                         if (supported(node)) copied.push_back(observeParameter(node, generation));
                     }
                 }, &busy)) {
-                    if (cancelled) return false;
+                    if (cancelled) return InventoryObservation::Cancelled;
                     break;
                 }
             } catch (const Pylon::GenericException&) {
-                return false;
+                return InventoryObservation::Unavailable;
             } catch (const std::exception&) {
-                return false;
+                return InventoryObservation::Unavailable;
             } catch (...) {
-                return false;
+                return InventoryObservation::Unavailable;
             }
         }
-        // Lifecycle work keeps its Busy admission; the observer retries without the barrier.
-        if (!busy || changeBatchCancelled()) return false;
+        // Lifecycle work keeps its Busy admission; the observer retries without the barrier. A
+        // refusal that is not Busy means the camera is unavailable, whatever the subscriptions are.
+        if (!busy) return InventoryObservation::Unavailable;
+        if (changeBatchCancelled()) {
+            notifyChangeProbe(ChangeProbe::ReadCancelled);
+            return InventoryObservation::Cancelled;
+        }
         std::this_thread::sleep_for(std::chrono::milliseconds(2));
     }
     std::sort(copied.begin(), copied.end(),
         [](const auto& a, const auto& b) { return a.target.name < b.target.name; });
     *output = std::move(copied);
-    return true;
+    return InventoryObservation::Observed;
 }
 
 void CameraSourceController::changeWorkerLoop() {
@@ -662,10 +670,20 @@ void CameraSourceController::changeWorkerLoop() {
 
 void CameraSourceController::processParameterChanges(const std::deque<std::string>& names,
     const std::vector<std::string>& snapshotIds) {
-    // A cancelled batch emits nothing. Dropped names are safe: a stopped controller delivers no
-    // more, and a subscription added later waits for its own snapshot, which observes the full
-    // inventory after everything dropped here.
-    if (changeBatchCancelled()) return;
+    // A cancelled batch emits nothing and ends no subscription: a cancelled read is never a
+    // disconnect, and every caller branches on the outcome the read returned instead of asking
+    // again, because subscription emptiness is not monotonic. A batch is only dropped when the
+    // controller is stopping or the subscription set was empty at the instant of the decision, so
+    // every subscription this batch took a snapshot id for has already left. A subscription
+    // requested after that instant pushed its snapshot id after this batch was taken, so the id
+    // stays in `_pendingSnapshotIds` and the next batch observes a full inventory for it. Dropped
+    // names are safe for the same reason: that snapshot is read after everything dropped here.
+    const auto batchCancelled = [this] {
+        if (!changeBatchCancelled()) return false;
+        notifyChangeProbe(ChangeProbe::BatchCancelled);
+        return true;
+    };
+    if (batchCancelled()) return;
     // One full observation serves the snapshot, a Root entry and a resync of this batch. Reuse is
     // valid only while no per-name observation has run after it, which holds whenever the batch
     // has a Root entry because that entry replaces every per-name observation.
@@ -685,8 +703,9 @@ void CameraSourceController::processParameterChanges(const std::deque<std::strin
             }
         }
         if (!snapshots.empty()) {
-            if (!observeParameterInventory(&inventory)) {
-                if (changeBatchCancelled()) return;
+            const auto observation = observeParameterInventory(&inventory);
+            if (observation == InventoryObservation::Cancelled) return;
+            if (observation == InventoryObservation::Unavailable) {
                 endParameterSubscriptions(DeviceParameterError::Disconnected,
                     "The camera disconnected while building a parameter snapshot.");
                 return;
@@ -799,12 +818,13 @@ void CameraSourceController::processParameterChanges(const std::deque<std::strin
     for (const auto& name : names) {
         if (hasRoot && (name != "Root" || rootObserved)) continue;
         // Stop between observations once the owner closes or the last subscriber has left.
-        if (changeBatchCancelled()) return;
+        if (batchCancelled()) return;
         if (name == "Root") {
             rootObserved = true;
             if (!inventoryObserved) {
-                if (!observeParameterInventory(&inventory)) {
-                    if (changeBatchCancelled()) return;
+                const auto observation = observeParameterInventory(&inventory);
+                if (observation == InventoryObservation::Cancelled) return;
+                if (observation == InventoryObservation::Unavailable) {
                     enqueueParameterConnectionLost(
                         "The camera disconnected while observing parameter changes.");
                     return;
@@ -823,6 +843,7 @@ void CameraSourceController::processParameterChanges(const std::deque<std::strin
             std::map<std::string, DeviceParameterDescriptor> observed;
             std::set<std::string> missing;
             bool found = false;
+            notifyChangeProbe(ChangeProbe::NameStarting);
             for (;;) {
                 bool busy = false;
                 {
@@ -850,13 +871,13 @@ void CameraSourceController::processParameterChanges(const std::deque<std::strin
                         break;
                     }
                 }
+                // A refusal that is not Busy means the camera is unavailable.
                 if (!busy) {
-                    if (changeBatchCancelled()) return;
                     enqueueParameterConnectionLost(
                         "The camera disconnected while observing parameter changes.");
                     return;
                 }
-                if (changeBatchCancelled()) return;
+                if (batchCancelled()) return;
                 std::this_thread::sleep_for(std::chrono::milliseconds(2));
             }
             if (!found) missing.insert(name);
@@ -866,11 +887,14 @@ void CameraSourceController::processParameterChanges(const std::deque<std::strin
     if (!resync.empty()) {
         // A Root batch observed nothing per name, so its inventory is at least as new as every delta
         // it queued; any other batch observed names after its last full read and needs a new one.
-        if (!hasRoot && !observeParameterInventory(&inventory)) {
-            if (changeBatchCancelled()) return;
-            endParameterSubscriptions(DeviceParameterError::Disconnected,
-                "The camera disconnected while resynchronizing parameter changes.");
-            return;
+        if (!hasRoot) {
+            const auto observation = observeParameterInventory(&inventory);
+            if (observation == InventoryObservation::Cancelled) return;
+            if (observation == InventoryObservation::Unavailable) {
+                endParameterSubscriptions(DeviceParameterError::Disconnected,
+                    "The camera disconnected while resynchronizing parameter changes.");
+                return;
+            }
         }
         if (changeWorkerStopped()) return;
         std::uint64_t revision = 0;

@@ -336,24 +336,9 @@ bool sawWritabilityTransition(const std::vector<DeviceParameterChange>& changes,
 }
 
 /**
- * @brief Queues a burst of Root invalidations, the way a write and a live start and stop do.
- * @note Each call refreshes the acquisition capabilities under the camera's feature lock before it
- *       dispatches, so the calls run on their own threads: sequential calls would wait for the
- *       observer's reads and never build a backlog.
- */
-void queueRootBacklog(Camera& camera, const int count)
-{
-    std::vector<std::thread> callers;
-    callers.reserve(std::size_t(count));
-    for (int index = 0; index < count; ++index)
-        callers.emplace_back([&camera] { camera.notifyFeaturesChanged(); });
-    for (auto& caller : callers) caller.join();
-}
-
-/**
  * @brief Counts nonwaiting feature admissions that found the feature lock held.
- * @note Only the change observer holds it for any length of time once the callers above are
- *       joined, so a busy admission means the observer is still reading.
+ * @note Only the change observer holds it for any length of time, so a busy admission means the
+ *       observer is still reading.
  */
 int busyAdmissions(Camera& camera, const int probes, const int spacingMs)
 {
@@ -372,6 +357,89 @@ int busyAdmissions(Camera& camera, const int probes, const int spacingMs)
 class CameraParameterControlTests : public QObject {
     Q_OBJECT
     std::unique_ptr<CameraSystem> _system;
+
+    using Probe = CameraSourceController::ChangeProbe;
+
+    /**
+     * @brief Orders the change observer's steps from the test thread.
+     * @note Installed as the controller's test probe. Each armed point blocks the observer the
+     *       first time it reaches that point, until the test releases it, `releaseWhen` turns true
+     *       or a ten second guard expires, and every point counts its visits. Arm a gate before
+     *       the controller it is installed in is created, so it outlives the observer.
+     */
+    class ProbeGate {
+    public:
+        void blockAt(const Probe point, std::function<bool()> releaseWhen = {})
+        {
+            std::lock_guard<std::mutex> lock(_mutex);
+            _points[point].armed = true;
+            _points[point].releaseWhen = std::move(releaseWhen);
+        }
+        void operator()(const Probe point)
+        {
+            std::function<bool()> releaseWhen;
+            {
+                std::unique_lock<std::mutex> lock(_mutex);
+                auto& state = _points[point];
+                ++state.visits;
+                _condition.notify_all();
+                if (!state.armed || state.blocked) return;
+                state.blocked = true;
+                state.entered = true;
+                releaseWhen = state.releaseWhen;
+                _condition.notify_all();
+            }
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+            std::unique_lock<std::mutex> lock(_mutex);
+            auto& state = _points[point];
+            while (!state.released && std::chrono::steady_clock::now() < deadline) {
+                if (releaseWhen) {
+                    lock.unlock();
+                    const bool done = releaseWhen();
+                    lock.lock();
+                    if (done) break;
+                }
+                _condition.wait_for(lock, std::chrono::milliseconds(5));
+            }
+        }
+        bool waitEntered(const Probe point, const int timeoutMs)
+        {
+            std::unique_lock<std::mutex> lock(_mutex);
+            return _condition.wait_for(lock, std::chrono::milliseconds(timeoutMs),
+                [&] { return _points[point].entered; });
+        }
+        bool waitVisits(const Probe point, const int visits, const int timeoutMs)
+        {
+            std::unique_lock<std::mutex> lock(_mutex);
+            return _condition.wait_for(lock, std::chrono::milliseconds(timeoutMs),
+                [&] { return _points[point].visits >= visits; });
+        }
+        int visits(const Probe point)
+        {
+            std::lock_guard<std::mutex> lock(_mutex);
+            return _points[point].visits;
+        }
+        void release(const Probe point)
+        {
+            std::lock_guard<std::mutex> lock(_mutex);
+            _points[point].released = true;
+            _condition.notify_all();
+        }
+
+    private:
+        struct State {
+            bool armed = false;
+            bool blocked = false;
+            bool entered = false;
+            bool released = false;
+            int visits = 0;
+            std::function<bool()> releaseWhen;
+        };
+        std::mutex _mutex;
+        std::condition_variable _condition;
+        std::map<Probe, State> _points;
+    };
+
 private slots:
     void initTestCase() {
         qputenv("PYLON_CAMEMU", "1");
@@ -1598,11 +1666,11 @@ private slots:
         system.removeCamera(camera);
     }
     /**
-     * A taken batch of Root invalidations must stop once its last subscription is released: the
-     * observer ends the full read in progress, drops the rest and emits nothing more. The test
-     * detects a worker that keeps reading by its hold on the feature lock; on the fixed observer
-     * it is idle after one bounded wind-down, and a worker that still reads the backlog shows as
-     * busy admissions throughout the window.
+     * A full read in progress must end as soon as its last subscription is released, and the
+     * Root backlog queued behind it must be dropped without another read or a message. The gate
+     * holds the observer at the start of the read while the subscription is released and a
+     * backlog is queued, then lets it continue: the read has to report its own cancellation, which
+     * a read that completes never does, and the dropped batch has to report its own.
      */
     void releasingTheLastSubscriptionStopsQueuedRootObservations() {
         qputenv("PYLON_CAMEMU", "1");
@@ -1611,23 +1679,26 @@ private slots:
         if (emulator.empty()) QSKIP("The pylon camera emulator is not installed.");
         auto* camera = system.addCamera(); QVERIFY(camera);
         {
+            ProbeGate gate;
+            ChangeCollector collector;
             CameraSourceController controller(camera);
             auto* capability = qobject_cast<IDeviceParameterControl*>(&controller);
             QVERIFY(capability);
             QVERIFY(camera->open(emulator));
             std::vector<DeviceParameterDescriptor> inventory;
-            QElapsedTimer inventoryTimer;
-            inventoryTimer.start();
             QVERIFY(controller.parameters(&inventory).error == DeviceParameterError::None);
-            const auto inventoryMs = inventoryTimer.elapsed();
             QVERIFY(!inventory.empty());
             const auto connectionId = inventory.front().target.connectionId;
-            ChangeCollector collector;
             QCOMPARE(capability->requestParameterChanges(connectionId, "watch-release",
                 collector.listener()).error, DeviceParameterError::None);
             QVERIFY(collector.waitFor(1, 5000));
 
-            queueRootBacklog(*camera, 128);
+            gate.blockAt(Probe::ReadStarted);
+            controller._changeProbe = std::ref(gate);
+            camera->notifyFeaturesChanged();
+            QVERIFY2(gate.waitEntered(Probe::ReadStarted, 5000), "The observer never started a read.");
+            for (int index = 0; index < 127; ++index) controller.enqueueParameterChange("Root");
+
             auto released = std::make_shared<std::promise<DeviceParameterResult>>();
             auto releasedFuture = released->get_future();
             QCOMPARE(capability->releaseParameterChanges(connectionId, "watch-release",
@@ -1636,22 +1707,25 @@ private slots:
             QVERIFY(releasedFuture.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
             QCOMPARE(releasedFuture.get().error, DeviceParameterError::None);
             const auto delivered = collector.size();
+            gate.release(Probe::ReadStarted);
 
-            // One read in progress may finish its current node batch; everything after is dropped.
-            QTest::qWait(int(2 * inventoryMs + 150));
-            const int busy = busyAdmissions(*camera, 100, 5);
-            QVERIFY2(busy <= 5, qPrintable(QStringLiteral(
-                "The observer kept reading after the last subscription left: %1 of 100 probes were busy "
-                "(one full inventory takes %2 ms).").arg(busy).arg(inventoryMs)));
+            QVERIFY2(gate.waitVisits(Probe::ReadCancelled, 1, 5000),
+                "The read in progress did not stop after the last subscription left.");
+            QVERIFY2(gate.waitVisits(Probe::BatchCancelled, 1, 5000),
+                "The queued Root batch was not dropped after the last subscription left.");
+            QCOMPARE(gate.visits(Probe::ReadStarted), 1);
+            QCOMPARE(busyAdmissions(*camera, 20, 5), 0);
             QCOMPARE(collector.size(), delivered);
             camera->close();
         }
         system.removeCamera(camera);
     }
     /**
-     * Destroying the controller while a Root backlog is queued must not wait for the backlog. A
-     * session close ends in this destructor, and a host that does not get its close response in
-     * time terminates the worker.
+     * Destroying the controller while a full read is in progress must stop that read at its next
+     * node instead of waiting for it to finish. A session close ends in this destructor, and a
+     * host that does not get its close response in time terminates the worker. The gate holds the
+     * observer at the start of the read until the destructor has marked the controller closing,
+     * so the read has to report its own cancellation, which a read that completes never does.
      */
     void destroyingTheControllerDuringQueuedRootObservationsEndsPromptly() {
         qputenv("PYLON_CAMEMU", "1");
@@ -1659,35 +1733,163 @@ private slots:
         const auto emulator = findEmulator(system);
         if (emulator.empty()) QSKIP("The pylon camera emulator is not installed.");
         auto* camera = system.addCamera(); QVERIFY(camera);
-        qint64 inventoryMs = 0;
+        ProbeGate gate;
         qint64 destroyMs = 0;
         {
+            ChangeCollector collector;
             auto controller = std::make_unique<CameraSourceController>(camera);
             auto* capability = qobject_cast<IDeviceParameterControl*>(controller.get());
             QVERIFY(capability);
             QVERIFY(camera->open(emulator));
             std::vector<DeviceParameterDescriptor> inventory;
-            QElapsedTimer inventoryTimer;
-            inventoryTimer.start();
             QVERIFY(controller->parameters(&inventory).error == DeviceParameterError::None);
-            inventoryMs = inventoryTimer.elapsed();
             QVERIFY(!inventory.empty());
             const auto connectionId = inventory.front().target.connectionId;
-            ChangeCollector collector;
             QCOMPARE(capability->requestParameterChanges(connectionId, "watch-destroy",
                 collector.listener()).error, DeviceParameterError::None);
             QVERIFY(collector.waitFor(1, 5000));
 
-            queueRootBacklog(*camera, 128);
+            auto* const observed = controller.get();
+            gate.blockAt(Probe::ReadStarted, [observed] { return observed->changeWorkerStopped(); });
+            controller->_changeProbe = std::ref(gate);
+            camera->notifyFeaturesChanged();
+            QVERIFY2(gate.waitEntered(Probe::ReadStarted, 5000), "The observer never started a read.");
+            for (int index = 0; index < 127; ++index) controller->enqueueParameterChange("Root");
+
             QElapsedTimer destroyTimer;
             destroyTimer.start();
             controller.reset();
             destroyMs = destroyTimer.elapsed();
         }
-        QVERIFY2(destroyMs < 2 * inventoryMs + 1500, qPrintable(QStringLiteral(
-            "Destroying the controller took %1 ms with a queued Root backlog (one full inventory "
-            "takes %2 ms).").arg(destroyMs).arg(inventoryMs)));
+        QVERIFY2(gate.visits(Probe::ReadCancelled) == 1,
+            "The read in progress kept running after the controller started closing.");
+        QCOMPARE(gate.visits(Probe::ReadStarted), 1);
+        QVERIFY2(destroyMs < 5000, qPrintable(QStringLiteral(
+            "Destroying the controller took %1 ms.").arg(destroyMs)));
         camera->close();
+        system.removeCamera(camera);
+    }
+    /**
+     * A batch of per-name observations must stop between names once the last subscription is
+     * released. The gate first holds a Root read so that fifty names queue as one batch, then holds
+     * the batch before its first name while the subscription is released; the batch must drop
+     * the other names and report its own cancellation.
+     */
+    void releasingTheLastSubscriptionDropsTheRestOfAPerNameBatch() {
+        qputenv("PYLON_CAMEMU", "1");
+        auto& system = *_system;
+        const auto emulator = findEmulator(system);
+        if (emulator.empty()) QSKIP("The pylon camera emulator is not installed.");
+        auto* camera = system.addCamera(); QVERIFY(camera);
+        {
+            ProbeGate gate;
+            ChangeCollector collector;
+            CameraSourceController controller(camera);
+            auto* capability = qobject_cast<IDeviceParameterControl*>(&controller);
+            QVERIFY(capability);
+            QVERIFY(camera->open(emulator));
+            std::vector<DeviceParameterDescriptor> inventory;
+            QVERIFY(controller.parameters(&inventory).error == DeviceParameterError::None);
+            QVERIFY(!inventory.empty());
+            const auto connectionId = inventory.front().target.connectionId;
+            const auto name = inventory.front().target.name;
+            QCOMPARE(capability->requestParameterChanges(connectionId, "watch-names",
+                collector.listener()).error, DeviceParameterError::None);
+            QVERIFY(collector.waitFor(1, 5000));
+
+            gate.blockAt(Probe::ReadStarted);
+            gate.blockAt(Probe::NameStarting);
+            controller._changeProbe = std::ref(gate);
+            camera->notifyFeaturesChanged();
+            QVERIFY2(gate.waitEntered(Probe::ReadStarted, 5000), "The observer never started a read.");
+            for (int index = 0; index < 50; ++index) controller.enqueueParameterChange(name);
+            gate.release(Probe::ReadStarted);
+            QVERIFY2(gate.waitEntered(Probe::NameStarting, 5000),
+                "The observer never started the per-name batch.");
+
+            auto released = std::make_shared<std::promise<DeviceParameterResult>>();
+            auto releasedFuture = released->get_future();
+            QCOMPARE(capability->releaseParameterChanges(connectionId, "watch-names",
+                [released](DeviceParameterResult value) { released->set_value(std::move(value)); }).error,
+                DeviceParameterError::None);
+            QVERIFY(releasedFuture.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+            QCOMPARE(releasedFuture.get().error, DeviceParameterError::None);
+            gate.release(Probe::NameStarting);
+
+            QVERIFY2(gate.waitVisits(Probe::BatchCancelled, 1, 5000),
+                "The per-name batch kept observing after the last subscription left.");
+            QCOMPARE(gate.visits(Probe::NameStarting), 1);
+            camera->close();
+        }
+        system.removeCamera(camera);
+    }
+    /**
+     * A subscription requested while the read that serves a released one is being dropped must
+     * still get its own snapshot and must never see a disconnect: the camera is connected, and a
+     * cancelled read says nothing about the connection. The gate holds the read at its start while
+     * the last subscription is released, so the next node sample drops the read, and holds it again
+     * at the drop while the new subscription is requested.
+     */
+    void newSubscriptionDuringACancelledReadStillGetsItsSnapshot() {
+        qputenv("PYLON_CAMEMU", "1");
+        auto& system = *_system;
+        const auto emulator = findEmulator(system);
+        if (emulator.empty()) QSKIP("The pylon camera emulator is not installed.");
+        auto* camera = system.addCamera(); QVERIFY(camera);
+        {
+            ProbeGate gate;
+            ChangeCollector first;
+            ChangeCollector second;
+            CameraSourceController controller(camera);
+            auto* capability = qobject_cast<IDeviceParameterControl*>(&controller);
+            QVERIFY(capability);
+            QVERIFY(camera->open(emulator));
+            std::vector<DeviceParameterDescriptor> inventory;
+            QVERIFY(controller.parameters(&inventory).error == DeviceParameterError::None);
+            QVERIFY(!inventory.empty());
+            const auto connectionId = inventory.front().target.connectionId;
+            QCOMPARE(capability->requestParameterChanges(connectionId, "watch-first",
+                first.listener()).error, DeviceParameterError::None);
+            QVERIFY(first.waitFor(1, 5000));
+
+            gate.blockAt(Probe::ReadStarted);
+            gate.blockAt(Probe::ReadCancelled);
+            controller._changeProbe = std::ref(gate);
+            camera->notifyFeaturesChanged();
+            QVERIFY2(gate.waitEntered(Probe::ReadStarted, 5000), "The observer never started a read.");
+
+            auto released = std::make_shared<std::promise<DeviceParameterResult>>();
+            auto releasedFuture = released->get_future();
+            QCOMPARE(capability->releaseParameterChanges(connectionId, "watch-first",
+                [released](DeviceParameterResult value) { released->set_value(std::move(value)); }).error,
+                DeviceParameterError::None);
+            QVERIFY(releasedFuture.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+            QCOMPARE(releasedFuture.get().error, DeviceParameterError::None);
+            gate.release(Probe::ReadStarted);
+            QVERIFY2(gate.waitEntered(Probe::ReadCancelled, 5000),
+                "The read in progress did not stop after the last subscription left.");
+
+            QCOMPARE(capability->requestParameterChanges(connectionId, "watch-second",
+                second.listener()).error, DeviceParameterError::None);
+            gate.release(Probe::ReadCancelled);
+
+            QVERIFY(second.waitFor(1, 10000));
+            const auto head = second.at(0);
+            QVERIFY(head.has_value());
+            QVERIFY2(head->error == DeviceParameterError::None
+                    && head->kind == DeviceParameterChangeKind::Snapshot,
+                qPrintable(QStringLiteral("The new subscription's first message was not its snapshot "
+                    "(error %1, message \"%2\").")
+                        .arg(int(head->error)).arg(QString::fromStdString(head->message))));
+            QVERIFY(!head->descriptors.empty());
+            // Nothing else arrives that ends or contradicts the snapshot, and the released
+            // subscription receives nothing for the dropped read.
+            QTest::qWait(300);
+            for (const auto& change : second.snapshot())
+                QCOMPARE(change.error, DeviceParameterError::None);
+            QCOMPARE(first.size(), std::size_t(1));
+            camera->close();
+        }
         system.removeCamera(camera);
     }
     void emulatedSingleAndLiveFollowAcquisitionMode() {

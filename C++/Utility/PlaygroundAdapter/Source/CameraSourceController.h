@@ -154,6 +154,7 @@ signals:
 
 private:
     friend class CameraRejectionSamplingTest;
+    friend class CameraParameterControlTests;
     struct ParameterSubscription;
     /** @brief Owns accepted worker lifetime independently of the caller's wait. */
     DeviceParameterResult scheduleParameterWork(std::function<void()> work);
@@ -176,11 +177,31 @@ private:
     void enqueueParameterChange(const std::string& nodeName);
     /** @brief Wakes the change thread with the disconnected terminal state. */
     void enqueueParameterConnectionLost(const std::string& message);
+    /** @brief How one full inventory read ended; callers branch on this value and never re-derive it. */
+    enum class InventoryObservation {
+        Observed,    ///< The output holds a complete copy.
+        Cancelled,   ///< The owner is closing or no subscription was left when the read was dropped.
+        Unavailable, ///< The camera is disconnected or its feature access failed.
+    };
     /** @brief Builds one full inventory copy under the camera feature locks.
-     *  @return false when the camera is unavailable or the batch was cancelled; a caller tells the
-     *          two apart with `changeBatchCancelled()` and reports a failure only for the first.
+     *  @return `Cancelled` is decided inside the read and is never a connection failure, so a caller
+     *          that gets it returns without ending or disconnecting any subscription. Subscription
+     *          emptiness is not monotonic: a subscription requested after the read was dropped is
+     *          unaffected, and the next batch observes its own full snapshot.
      */
-    bool observeParameterInventory(std::vector<DeviceParameterDescriptor>* output);
+    InventoryObservation observeParameterInventory(std::vector<DeviceParameterDescriptor>* output);
+    /** @brief Test-only observation points of the change observer; unset in production. */
+    enum class ChangeProbe {
+        ReadStarted,    ///< A full read holds the camera feature locks and is about to visit nodes.
+        ReadCancelled,  ///< A full read was dropped because the owner closed or no subscription was left.
+        NameStarting,   ///< One per-name observation is about to run.
+        BatchCancelled, ///< A taken batch was dropped between observations.
+    };
+    /** @brief Calls the test probe, if one is set; never on the frame path. */
+    void notifyChangeProbe(const ChangeProbe point) const {
+        if (_changeProbe) _changeProbe(point);
+    }
+    std::function<void(ChangeProbe)> _changeProbe;
     /** @brief Reports whether the owner is closing the observer, reading the flags with acquire order. */
     bool changeWorkerStopped() const noexcept;
     /** @brief Reports whether the observer is stopping or no subscription remains to receive its work. */
