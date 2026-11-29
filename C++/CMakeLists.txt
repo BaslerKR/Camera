@@ -489,12 +489,85 @@ if(CAMERA_BUILD_PLAYGROUND_PLUGIN)
             Qt6::Concurrent
             Qt6::Test
         )
-        # Emulator-backed cases skip when the pylon camera emulator is not installed.
-        add_test(NAME camera_parameter_control_test COMMAND camera_parameter_control_test)
-        set_tests_properties(camera_parameter_control_test PROPERTIES
-            ENVIRONMENT "PYLON_CAMEMU=1;QT_QPA_PLATFORM=offscreen"
-            TIMEOUT 360
+        # Emulator-backed cases skip when the pylon camera emulator is not installed. Each emulator
+        # case opens and closes its own camera, which costs about 26 s, and several cases assert the
+        # open, claim and destruction lifecycle themselves, so the cases cannot share one opened
+        # camera. The cases run as three CTest entries over disjoint slot lists, each well inside the
+        # timeout (measured about 160 s, 107 s and 107 s). initTestCase and cleanupTestCase run in
+        # every entry. The union of the lists must equal every slot of the test class: the check below
+        # fails the configure when a slot is missing from, or listed twice in, the entries.
+        set(CAMERA_PARAMETER_CONTROL_TESTS_TARGETS_AND_CONNECTIONS
+            targetResolutionSessionOptionSelectsTerminalWait
+            targetResolutionReportsDeadlineAsTimeout
+            terminalEmptyStartupCatalogIsPublishedNotTimeout
+            firstConnectionTargetsRequestUsesWorkerDiscoveryCatalog
+            firstTargetsRequestWaitsForDelayedStartupDiscovery
+            closingControllerCancelsWaitingTargetRead
+            targetObservationWaitsForEnumerationAlreadyInFlightPastBudget
+            emptyDelayedEnumerationCompletesWithoutObserverFailureAfterBudget
+            startupDiscoveryDoesNotEnumerateAgainAtItsDeadline
+            workerPreflightReturnsSnapshotThenUserTargetsWait
+            connectionCapabilityRejectsMalformedCallsAndCompletesExactlyOnce
+            acceptedConnectionWorkDrainsOnControllerDestruction
+            connectionLifecycleUsesExactEmulatedTargets
+            connectionStateReportsItsSourceAndDeliveredFrames
+            removedCameraReleasesItsClaimBeforeAnotherTarget
+            concurrentConnectRequestsKeepOneClaim
         )
+        set(CAMERA_PARAMETER_CONTROL_TESTS_PARAMETERS
+            emulatedSdkParametersAndConnectionLifetime
+            parameterVisibilityUsesConcreteGenApiNodes
+            parameterTreeCarriesGenApiStructure
+            parameterChangesDeliverSnapshotDeltaAndWritability
+            parameterChangeOverflowResyncs
+        )
+        set(CAMERA_PARAMETER_CONTROL_TESTS_ACQUISITION_AND_CANCELLATION
+            releasingTheLastSubscriptionStopsQueuedRootObservations
+            destroyingTheControllerDuringQueuedRootObservationsEndsPromptly
+            emulatedSingleAndLiveFollowAcquisitionMode
+        )
+        set(_parameter_control_source
+            "${CMAKE_CURRENT_SOURCE_DIR}/Utility/PlaygroundAdapter/Tests/ParameterControlTest.cpp")
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_parameter_control_source}")
+        file(READ "${_parameter_control_source}" _parameter_control_text)
+        # Every slot is declared on one line at class-member indentation: "    void name() {".
+        string(REGEX MATCHALL "\n    void [A-Za-z0-9_]+\\(\\) \\{" _parameter_control_declared
+            "${_parameter_control_text}")
+        set(_parameter_control_slots)
+        foreach(_declaration IN LISTS _parameter_control_declared)
+            string(REGEX REPLACE "^\n    void ([A-Za-z0-9_]+)\\(\\) \\{$" "\\1" _slot "${_declaration}")
+            if(NOT _slot STREQUAL "initTestCase" AND NOT _slot STREQUAL "cleanupTestCase")
+                list(APPEND _parameter_control_slots "${_slot}")
+            endif()
+        endforeach()
+        set(_parameter_control_assigned
+            ${CAMERA_PARAMETER_CONTROL_TESTS_TARGETS_AND_CONNECTIONS}
+            ${CAMERA_PARAMETER_CONTROL_TESTS_PARAMETERS}
+            ${CAMERA_PARAMETER_CONTROL_TESTS_ACQUISITION_AND_CANCELLATION})
+        if(NOT _parameter_control_slots)
+            message(FATAL_ERROR "No slot was found in ParameterControlTest.cpp; update the slot check.")
+        endif()
+        list(SORT _parameter_control_slots)
+        list(SORT _parameter_control_assigned)
+        if(NOT _parameter_control_slots STREQUAL _parameter_control_assigned)
+            message(FATAL_ERROR
+                "The camera_parameter_control_test entries must cover every slot of ParameterControlTest.cpp "
+                "exactly once.\nDeclared: ${_parameter_control_slots}\nAssigned: ${_parameter_control_assigned}")
+        endif()
+        function(camera_add_parameter_control_test entry)
+            add_test(NAME camera_parameter_control_test_${entry}
+                COMMAND camera_parameter_control_test ${ARGN})
+            set_tests_properties(camera_parameter_control_test_${entry} PROPERTIES
+                ENVIRONMENT "PYLON_CAMEMU=1;QT_QPA_PLATFORM=offscreen"
+                TIMEOUT 360
+            )
+        endfunction()
+        camera_add_parameter_control_test(targets_and_connections
+            ${CAMERA_PARAMETER_CONTROL_TESTS_TARGETS_AND_CONNECTIONS})
+        camera_add_parameter_control_test(parameters
+            ${CAMERA_PARAMETER_CONTROL_TESTS_PARAMETERS})
+        camera_add_parameter_control_test(acquisition_and_cancellation
+            ${CAMERA_PARAMETER_CONTROL_TESTS_ACQUISITION_AND_CANCELLATION})
 
         # Device-free sampling and host-enum mapping checks for assembly evidence.
         add_executable(camera_rejection_sampling_test
