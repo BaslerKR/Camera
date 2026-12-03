@@ -1,5 +1,7 @@
 #include "CameraSourceController.h"
 #include "CameraParameterVisibility.h"
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QThread>
 #include <algorithm>
 #include <chrono>
