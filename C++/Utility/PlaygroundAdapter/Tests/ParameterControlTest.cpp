@@ -819,7 +819,7 @@ private slots:
         QVERIFY(targets.empty());
         QCOMPARE(enumerationCalls.load(), 1);
     }
-    void preflightSnapshotIsImmediateThenSessionTargetsWait() {
+    void preflightCatalogReturnsWhileScanRunsThenSessionTargetsWait() {
         std::promise<void> delayedEnumerationStarted;
         auto delayedStarted = delayedEnumerationStarted.get_future();
         std::promise<void> releaseEnumeration;
@@ -851,9 +851,16 @@ private slots:
             QFAIL("Startup discovery did not reach the delayed fake transport enumeration.");
         }
 
-        // The package-level preflight copies the published catalog at once, without waiting for
-        // the running scan; the session's own target read waits for it.
-        const auto preflightTargets = CameraSourceController::catalogFromDevices(system.deviceCatalog(false));
+        // The package-level Preflight read (the body of requestDeviceTargets(Preflight)) returns
+        // the published catalog while the scan is still blocked; the session's own read waits.
+        auto preflightFuture = std::async(std::launch::async,
+            [&system] { return CameraSourceController::preflightCatalog(system); });
+        if (preflightFuture.wait_for(std::chrono::seconds{2}) != std::future_status::ready) {
+            releaseEnumeration.set_value();
+            preflightFuture.wait();
+            QFAIL("Preflight waited for the running startup scan.");
+        }
+        const auto preflightTargets = preflightFuture.get();
 
         auto targetsPromise = std::make_shared<std::promise<DeviceConnectionTargets>>();
         auto targetsFuture = targetsPromise->get_future();
@@ -901,6 +908,57 @@ private slots:
         QCOMPARE(concurrentTargets.result.error, DeviceConnectionError::None);
         QCOMPARE(concurrentTargets.targets.size(), std::size_t(1));
         QCOMPARE(concurrentTargets.targets.front().targetId, targetId);
+    }
+    void completeCatalogWaitsForTerminalScanAndReportsCancellation() {
+        std::promise<void> delayedEnumerationStarted;
+        auto delayedStarted = delayedEnumerationStarted.get_future();
+        std::promise<void> releaseEnumeration;
+        auto release = releaseEnumeration.get_future().share();
+        std::atomic<int> enumerationCalls{0};
+        const std::string targetId = "BaslerGigE#12345678#192.0.2.51:3956";
+        CameraSystem system([&](DeviceInfoList_t& devices) {
+            const int call = enumerationCalls.fetch_add(1);
+            if (call == 0) return;
+            if (call == 1) {
+                delayedEnumerationStarted.set_value();
+                release.wait();
+            }
+            Pylon::CDeviceInfo device;
+            device.SetDeviceClass("BaslerGigE");
+            device.SetSerialNumber("12345678");
+            device.SetFriendlyName("Basler GigE (complete)");
+            device.SetFullName(targetId.c_str());
+            devices.push_back(device);
+        });
+        system.startInitialDiscovery(std::chrono::seconds{3});
+        if (delayedStarted.wait_for(std::chrono::seconds(2)) != std::future_status::ready) {
+            releaseEnumeration.set_value();
+            QFAIL("Startup discovery did not reach the delayed fake transport enumeration.");
+        }
+
+        // A cancelled Complete read completes as Unavailable and carries no targets.
+        std::atomic<bool> cancelled{true};
+        const auto cancelledTargets = CameraSourceController::completeCatalog(
+            system, std::chrono::seconds{5}, [&cancelled] { return cancelled.load(); });
+        QCOMPARE(cancelledTargets.result.error, DeviceConnectionError::Unavailable);
+        QVERIFY(cancelledTargets.targets.empty());
+
+        // An uncancelled Complete read stays pending until the scan publishes, then returns it.
+        cancelled = false;
+        auto pending = std::async(std::launch::async, [&system, &cancelled] {
+            return CameraSourceController::completeCatalog(
+                system, std::chrono::seconds{5}, [&cancelled] { return cancelled.load(); });
+        });
+        const bool returnedWhileScanRuns = pending.wait_for(std::chrono::milliseconds{150})
+            == std::future_status::ready;
+        releaseEnumeration.set_value();
+        const bool completed = pending.wait_for(std::chrono::seconds{3}) == std::future_status::ready;
+        QVERIFY(!returnedWhileScanRuns);
+        QVERIFY(completed);
+        const auto targets = pending.get();
+        QCOMPARE(targets.result.error, DeviceConnectionError::None);
+        QCOMPARE(targets.targets.size(), std::size_t(1));
+        QCOMPARE(targets.targets.front().targetId, targetId);
     }
     void connectionCapabilityRejectsMalformedCallsAndCompletesExactlyOnce() {
         auto* camera = _system->addCamera(); QVERIFY(camera);

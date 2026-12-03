@@ -1,5 +1,6 @@
 #include "CameraSourceController.h"
 #include "CameraParameterVisibility.h"
+#include "CameraSystem.h"
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QThread>
@@ -1158,6 +1159,28 @@ DeviceConnectionTargets CameraSourceController::catalogFromDiscovery(const Camer
         return {{DeviceConnectionError::BackendFailure, awaited.error}, {}};
     }
     return catalogFromDevices(awaited.catalog);
+}
+
+DeviceConnectionTargets CameraSourceController::preflightCatalog(CameraSystem& system) {
+    try {
+        return catalogFromDevices(system.deviceCatalog(false));
+    } catch (const std::exception& error) {
+        return {{DeviceConnectionError::BackendFailure, error.what()}, {}};
+    } catch (...) {
+        return {{DeviceConnectionError::BackendFailure, "The camera catalog could not be read."}, {}};
+    }
+}
+
+DeviceConnectionTargets CameraSourceController::completeCatalog(
+    CameraSystem& system, std::chrono::milliseconds waitLimit, const std::function<bool()>& cancelled)
+{
+    try {
+        return catalogFromDiscovery(system.awaitInitialDiscoveryForTarget(waitLimit, cancelled));
+    } catch (const std::exception& error) {
+        return {{DeviceConnectionError::BackendFailure, error.what()}, {}};
+    } catch (...) {
+        return {{DeviceConnectionError::BackendFailure, "The camera discovery authority failed."}, {}};
+    }
 }
 
 DeviceConnectionResult CameraSourceController::catalogWork(bool refresh, TargetsCompletion completion,

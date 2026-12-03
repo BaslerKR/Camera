@@ -7,7 +7,9 @@
 #include "DeviceRuntime/Contract/DeviceParameterControl.h"
 #include "DeviceRuntime/Contract/FrameContextClient.h"
 #include <condition_variable>
+#include <chrono>
 #include <deque>
+#include <functional>
 #include <map>
 #include <QString>
 #include <QSet>
@@ -93,6 +95,18 @@ public:
     static DeviceConnectionTargets catalogFromDiscovery(const CameraInitialDiscoveryAwait& awaited);
     /** @brief Copies a cached device list as the typed target catalog. */
     static DeviceConnectionTargets catalogFromDevices(const std::vector<CameraDeviceDescriptor>& devices);
+    /**
+     * @brief Copies the catalog published so far without waiting for a running startup scan.
+     * @note This is the body of `IDeviceRuntime::requestDeviceTargets(Preflight)`.
+     */
+    static DeviceConnectionTargets preflightCatalog(CameraSystem& system);
+    /**
+     * @brief Waits for the terminal startup catalog and maps the outcome to the typed result.
+     * @note This is the body of `IDeviceRuntime::requestDeviceTargets(Complete)`. Blocks up to
+     *       `waitLimit`, so the caller runs it off the runtime owner thread. `cancelled` is polled.
+     */
+    static DeviceConnectionTargets completeCatalog(
+        CameraSystem& system, std::chrono::milliseconds waitLimit, const std::function<bool()>& cancelled);
     CameraSourceController(Camera* camera, IDevicePluginResourceClaims* claims = nullptr,
         std::shared_ptr<IDevicePluginResourceClaim>* claim = nullptr,
         QObject* parent = nullptr, InitialTargetsPolicy initialTargetsPolicy = InitialTargetsPolicy::Cached,

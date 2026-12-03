@@ -175,30 +175,17 @@ public:
         if (!system) return {DeviceConnectionError::Unavailable, "Camera plugin is shutting down."};
         if (mode == DeviceTargetCatalogMode::Preflight) {
             // The retained startup scan may still be running; copy whatever it has published.
-            DeviceConnectionTargets copied;
-            try {
-                copied = CameraSourceController::catalogFromDevices(system->deviceCatalog(false));
-            } catch (const std::exception& error) {
-                copied.result = {DeviceConnectionError::BackendFailure, error.what()};
-            }
-            try { completion(std::move(copied)); } catch (...) {}
+            try { completion(CameraSourceController::preflightCatalog(*system)); } catch (...) {}
             return {};
         }
-        // A complete read waits for the terminal startup catalog, so it runs off the owner thread.
+        // A complete read waits for the terminal catalog, so it runs off the owner thread.
         std::lock_guard<std::mutex> lock(_catalogMutex);
         if (_catalogThread.joinable()) _catalogThread.join();
         _catalogCancelled.store(false, std::memory_order_release);
         _catalogThread = std::thread([this, system, completion = std::move(completion)] {
-            DeviceConnectionTargets copied;
-            try {
-                copied = CameraSourceController::catalogFromDiscovery(system->awaitInitialDiscoveryForTarget(
-                    CompleteCatalogWait, [this] { return _catalogCancelled.load(std::memory_order_acquire); }));
-            } catch (const std::exception& error) {
-                copied.result = {DeviceConnectionError::BackendFailure, error.what()};
-            } catch (...) {
-                copied.result = {DeviceConnectionError::BackendFailure, "The camera discovery authority failed."};
-            }
-            try { completion(std::move(copied)); } catch (...) {}
+            auto targets = CameraSourceController::completeCatalog(*system, CompleteCatalogWait,
+                [this] { return _catalogCancelled.load(std::memory_order_acquire); });
+            try { completion(std::move(targets)); } catch (...) {}
         });
         return {};
     }

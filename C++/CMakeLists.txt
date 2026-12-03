@@ -506,7 +506,8 @@ if(CAMERA_BUILD_PLAYGROUND_PLUGIN)
             targetObservationWaitsForEnumerationAlreadyInFlightPastBudget
             emptyDelayedEnumerationCompletesWithoutObserverFailureAfterBudget
             startupDiscoveryDoesNotEnumerateAgainAtItsDeadline
-            preflightSnapshotIsImmediateThenSessionTargetsWait
+            preflightCatalogReturnsWhileScanRunsThenSessionTargetsWait
+            completeCatalogWaitsForTerminalScanAndReportsCancellation
             connectionCapabilityRejectsMalformedCallsAndCompletesExactlyOnce
             acceptedConnectionWorkDrainsOnControllerDestruction
             connectionLifecycleUsesExactEmulatedTargets
