@@ -518,6 +518,7 @@ if(CAMERA_BUILD_PLAYGROUND_PLUGIN)
         set(CAMERA_PARAMETER_CONTROL_TESTS_PARAMETERS
             emulatedSdkParametersAndConnectionLifetime
             parameterVisibilityUsesConcreteGenApiNodes
+            unavailableUserFacingFeatureStaysVisibleThroughAccessTransitions
             parameterTreeCarriesGenApiStructure
             parameterChangesDeliverSnapshotDeltaAndWritability
             parameterChangeOverflowResyncs

@@ -1419,14 +1419,19 @@ private slots:
         const char* xml =
             "<?xml version=\"1.0\" encoding=\"utf-8\"?>"
             "<RegisterDescription ModelName=\"Fixture\" VendorName=\"Test\" ProductGuid=\"00000000-0000-0000-0000-000000000001\" VersionGuid=\"00000000-0000-0000-0000-000000000002\" ToolTip=\"Fixture\" StandardNameSpace=\"None\" SchemaMajorVersion=\"1\" SchemaMinorVersion=\"1\" SchemaSubMinorVersion=\"0\" MajorVersion=\"1\" MinorVersion=\"0\" SubMinorVersion=\"0\" xmlns=\"http://www.genicam.org/GenApi/Version_1_1\">"
-            "  <Category Name=\"Root\"><pFeature>Features</pFeature><pFeature>Events</pFeature></Category>"
-            "  <Category Name=\"Features\"><pFeature>Normal</pFeature><pFeature>WriteOnly</pFeature><pFeature>Unavailable</pFeature></Category>"
+            "  <Category Name=\"Root\"><pFeature>Features</pFeature><pFeature>Events</pFeature><pFeature>Blocked</pFeature></Category>"
+            "  <Category Name=\"Features\"><pFeature>Normal</pFeature><pFeature>WriteOnly</pFeature><pFeature>Unavailable</pFeature><pFeature>NotImplemented</pFeature><pFeature>Gate</pFeature><pFeature>Gated</pFeature></Category>"
             "  <Category Name=\"Events\"><DisplayName>Events Generation</DisplayName><pFeature>EventGroup</pFeature></Category>"
             "  <Category Name=\"EventGroup\"><pFeature>EventValue</pFeature></Category>"
+            "  <Category Name=\"Blocked\"><pFeature>BlockedValue</pFeature></Category>"
             "  <Integer Name=\"Normal\"><Value>1</Value><Min>0</Min><Max>10</Max></Integer>"
             "  <Integer Name=\"WriteOnly\"><Value>1</Value><Min>0</Min><Max>10</Max></Integer>"
             "  <Integer Name=\"Unavailable\"><Value>1</Value><Min>0</Min><Max>10</Max></Integer>"
+            "  <Integer Name=\"NotImplemented\"><Value>1</Value><Min>0</Min><Max>10</Max></Integer>"
+            "  <Integer Name=\"Gate\"><Value>0</Value><Min>0</Min><Max>1</Max></Integer>"
+            "  <Integer Name=\"Gated\"><pIsAvailable>Gate</pIsAvailable><Value>1</Value><Min>0</Min><Max>10</Max></Integer>"
             "  <Integer Name=\"EventValue\"><Value>1</Value><Min>0</Min><Max>10</Max></Integer>"
+            "  <Integer Name=\"BlockedValue\"><Value>1</Value><Min>0</Min><Max>10</Max></Integer>"
             "</RegisterDescription>";
         GenApi::CNodeMapRef map;
         try { map._LoadXMLFromString(xml); }
@@ -1434,15 +1439,128 @@ private slots:
         auto* normal = map._GetNode("Normal");
         auto* writeOnly = map._GetNode("WriteOnly");
         auto* unavailable = map._GetNode("Unavailable");
+        auto* notImplemented = map._GetNode("NotImplemented");
+        auto* gate = map._GetNode("Gate");
+        auto* gated = map._GetNode("Gated");
         auto* event = map._GetNode("EventValue");
-        QVERIFY(normal && writeOnly && unavailable && event);
+        auto* blocked = map._GetNode("Blocked");
+        auto* blockedValue = map._GetNode("BlockedValue");
+        QVERIFY(normal && writeOnly && unavailable && notImplemented && gate && gated
+            && event && blocked && blockedValue);
         writeOnly->ImposeAccessMode(GenApi::WO);
         unavailable->ImposeAccessMode(GenApi::NA);
+        notImplemented->ImposeAccessMode(GenApi::NI);
+        blocked->ImposeAccessMode(GenApi::NA);
         QCOMPARE(writeOnly->GetAccessMode(), GenApi::WO);
+        QCOMPARE(notImplemented->GetAccessMode(), GenApi::NI);
+        QVERIFY(!GenApi::IsAvailable(notImplemented));
+        QVERIFY(!GenApi::IsAvailable(blocked));
         QVERIFY(cameraUserFacingFeature(normal));
         QVERIFY(!cameraUserFacingFeature(writeOnly));
         QVERIFY(!cameraUserFacingFeature(event));
         QVERIFY(cameraUserFacingFeature(unavailable));
+        // `NI` is not folded into visibility: a not-implemented feature under an available
+        // category stays user-facing, just like a temporarily unavailable (`NA`) feature.
+        QVERIFY(cameraUserFacingFeature(notImplemented));
+        // An unavailable enclosing category hides its descendants.
+        QVERIFY(!cameraUserFacingFeature(blockedValue));
+        // Selector-gated availability (`pIsAvailable` via Gate): NA -> RW -> NA keeps the
+        // feature user-facing while `IsAvailable` follows the selector.
+        GenApi::CIntegerPtr gateValue(gate);
+        QVERIFY(static_cast<bool>(gateValue));
+        QCOMPARE(gateValue->GetValue(), std::int64_t(0));
+        QVERIFY(!GenApi::IsAvailable(gated));
+        QVERIFY(cameraUserFacingFeature(gated));
+        gateValue->SetValue(1);
+        QVERIFY(GenApi::IsAvailable(gated));
+        QVERIFY(cameraUserFacingFeature(gated));
+        gateValue->SetValue(0);
+        QVERIFY(!GenApi::IsAvailable(gated));
+        QVERIFY(cameraUserFacingFeature(gated));
+    }
+    void unavailableUserFacingFeatureStaysVisibleThroughAccessTransitions() {
+        qputenv("PYLON_CAMEMU", "1");
+        auto& system = *_system;
+        const auto emulator = findEmulator(system);
+        if (emulator.empty()) QSKIP("The pylon camera emulator is not installed.");
+        auto* camera = system.addCamera(); QVERIFY(camera);
+        {
+            CameraSourceController controller(camera);
+            QVERIFY(camera->open(emulator));
+            const auto findNamed = [](const std::vector<DeviceParameterDescriptor>& inventory,
+                const char* name) {
+                return std::find_if(inventory.cbegin(), inventory.cend(),
+                    [name](const auto& descriptor) { return descriptor.target.name == name; });
+            };
+            const auto imposeWidth = [&](GenApi::EAccessMode mode) {
+                bool imposed = false;
+                const bool accessed = camera->accessFeatures([&](GenApi::INodeMap& map, std::uint64_t) {
+                    auto* width = map.GetNode("Width");
+                    if (!width) return;
+                    width->ImposeAccessMode(mode);
+                    imposed = width->GetAccessMode() == mode;
+                });
+                return accessed && imposed;
+            };
+
+            std::vector<DeviceParameterDescriptor> baseline;
+            const auto listed = controller.parameters(&baseline);
+            QVERIFY2(listed.error == DeviceParameterError::None, listed.message.c_str());
+            const auto initial = findNamed(baseline, "Width");
+            QVERIFY(initial != baseline.cend());
+            QVERIFY(initial->available);
+            QVERIFY(initial->visibility != DeviceParameterVisibility::Hidden);
+            QVERIFY(initial->value);
+            QVERIFY(initial->integerMinimum && initial->integerMaximum);
+            const auto connectionId = initial->target.connectionId;
+            const auto visibility = initial->visibility;
+            const auto selectors = initial->target.selectors;
+
+            QVERIFY(imposeWidth(GenApi::NA));
+            std::vector<DeviceParameterDescriptor> unavailable;
+            const auto afterNaListed = controller.parameters(&unavailable);
+            QVERIFY2(afterNaListed.error == DeviceParameterError::None, afterNaListed.message.c_str());
+            const auto afterNa = findNamed(unavailable, "Width");
+            QVERIFY(afterNa != unavailable.cend());
+            QCOMPARE(afterNa->target.connectionId, connectionId);
+            QCOMPARE(afterNa->target.selectors, selectors);
+            QCOMPARE(afterNa->visibility, visibility);
+            QVERIFY(!afterNa->available);
+            QVERIFY(!afterNa->value);
+            QVERIFY(!afterNa->integerMinimum);
+            QVERIFY(!afterNa->integerMaximum);
+            QVERIFY(!afterNa->integerIncrement);
+
+            QVERIFY(imposeWidth(GenApi::RW));
+            std::vector<DeviceParameterDescriptor> available;
+            const auto afterRwListed = controller.parameters(&available);
+            QVERIFY2(afterRwListed.error == DeviceParameterError::None, afterRwListed.message.c_str());
+            const auto afterRw = findNamed(available, "Width");
+            QVERIFY(afterRw != available.cend());
+            QCOMPARE(afterRw->target.connectionId, connectionId);
+            QCOMPARE(afterRw->target.selectors, selectors);
+            QCOMPARE(afterRw->visibility, visibility);
+            QVERIFY(afterRw->available);
+            QVERIFY(afterRw->value);
+            QVERIFY(afterRw->integerMinimum && afterRw->integerMaximum);
+
+            QVERIFY(imposeWidth(GenApi::NA));
+            std::vector<DeviceParameterDescriptor> unavailableAgain;
+            const auto afterNaAgainListed = controller.parameters(&unavailableAgain);
+            QVERIFY2(afterNaAgainListed.error == DeviceParameterError::None, afterNaAgainListed.message.c_str());
+            const auto afterNaAgain = findNamed(unavailableAgain, "Width");
+            QVERIFY(afterNaAgain != unavailableAgain.cend());
+            QCOMPARE(afterNaAgain->target.connectionId, connectionId);
+            QCOMPARE(afterNaAgain->target.selectors, selectors);
+            QCOMPARE(afterNaAgain->visibility, visibility);
+            QVERIFY(!afterNaAgain->available);
+            QVERIFY(!afterNaAgain->value);
+            QVERIFY(!afterNaAgain->integerMinimum);
+            QVERIFY(!afterNaAgain->integerMaximum);
+            QVERIFY(!afterNaAgain->integerIncrement);
+            camera->close();
+        }
+        system.removeCamera(camera);
     }
     void parameterTreeCarriesGenApiStructure() {
         qputenv("PYLON_CAMEMU", "1");
