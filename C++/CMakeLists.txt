@@ -497,7 +497,7 @@ if(CAMERA_BUILD_PLAYGROUND_PLUGIN)
         # every entry. The union of the lists must equal every slot of the test class: the check below
         # fails the configure when a slot is missing from, or listed twice in, the entries.
         set(CAMERA_PARAMETER_CONTROL_TESTS_TARGETS_AND_CONNECTIONS
-            targetResolutionSessionOptionSelectsTerminalWait
+            catalogFromDiscoveryMapsEveryWaitOutcome
             targetResolutionReportsDeadlineAsTimeout
             terminalEmptyStartupCatalogIsPublishedNotTimeout
             firstConnectionTargetsRequestUsesWorkerDiscoveryCatalog
@@ -506,7 +506,7 @@ if(CAMERA_BUILD_PLAYGROUND_PLUGIN)
             targetObservationWaitsForEnumerationAlreadyInFlightPastBudget
             emptyDelayedEnumerationCompletesWithoutObserverFailureAfterBudget
             startupDiscoveryDoesNotEnumerateAgainAtItsDeadline
-            workerPreflightReturnsSnapshotThenUserTargetsWait
+            preflightSnapshotIsImmediateThenSessionTargetsWait
             connectionCapabilityRejectsMalformedCallsAndCompletesExactlyOnce
             acceptedConnectionWorkDrainsOnControllerDestruction
             connectionLifecycleUsesExactEmulatedTargets

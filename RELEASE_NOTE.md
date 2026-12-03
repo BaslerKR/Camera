@@ -1,5 +1,7 @@
 ## Unreleased
 
+- Implement `IDeviceRuntime::requestDeviceTargets` so the Host reads the target catalog without a discovery session: `Preflight` copies the published startup catalog and `Complete` waits once for the terminal catalog (bounded at 65 s, reported as a typed `Timeout`). The first session of a worker no longer carries a preflight policy; the `targetResolution` session option, `resolveInitialTargetsPolicy` and `InitialTargetsPolicy::WorkerPreflightThenWait` are removed. Requires Core with the session-free catalog read in `IDeviceRuntime/8.0`.
+
 - Include the Qt JSON headers used by acquisition-mode diagnostic logging in `CameraParameterControl.cpp`, so the Playground plugin compiles on Linux where those types are not complete through transitive Qt headers.
 
 - Run the adapter connection and parameter tests (`camera_parameter_control_test`) as three CTest entries (`camera_parameter_control_test_targets_and_connections`, `camera_parameter_control_test_parameters`, `camera_parameter_control_test_acquisition_and_cancellation`) over disjoint slot lists, so each entry stays well inside the 360 s timeout as emulator cases are added. Configure fails when a slot of `ParameterControlTest.cpp` is missing from, or listed twice in, the entries.

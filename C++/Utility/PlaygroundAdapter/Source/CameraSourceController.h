@@ -84,9 +84,15 @@ public:
     using Completion = IDeviceParameterControl::Completion;
     using ChangeListener = IDeviceParameterControl::ChangeListener;
     using TargetsCompletion = IDeviceConnectionControl::TargetsCompletion;
-    enum class InitialTargetsPolicy { Cached, WaitForInitialDiscovery, WorkerPreflightThenWait };
-    /** @brief Maps a discovery-session preflight and a target-resolution ask to the first-read policy. */
-    static InitialTargetsPolicy resolveInitialTargetsPolicy(bool discoverySessionPending, bool targetResolution);
+    enum class InitialTargetsPolicy { Cached, WaitForInitialDiscovery };
+    /**
+     * @brief Maps one startup-discovery wait outcome to the typed target catalog.
+     * @note A deadline is `Timeout`, a cancellation is `Unavailable`, a failed scan is
+     *       `BackendFailure`, and an authoritative empty catalog stays a successful empty result.
+     */
+    static DeviceConnectionTargets catalogFromDiscovery(const CameraInitialDiscoveryAwait& awaited);
+    /** @brief Copies a cached device list as the typed target catalog. */
+    static DeviceConnectionTargets catalogFromDevices(const std::vector<CameraDeviceDescriptor>& devices);
     CameraSourceController(Camera* camera, IDevicePluginResourceClaims* claims = nullptr,
         std::shared_ptr<IDevicePluginResourceClaim>* claim = nullptr,
         QObject* parent = nullptr, InitialTargetsPolicy initialTargetsPolicy = InitialTargetsPolicy::Cached,

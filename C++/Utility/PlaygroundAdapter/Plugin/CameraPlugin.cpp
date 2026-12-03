@@ -9,6 +9,7 @@
 #include <chrono>
 #include <memory>
 #include <mutex>
+#include <thread>
 
 class CameraPluginTitleState final {
 public:
@@ -64,12 +65,12 @@ public:
         std::shared_ptr<CameraSystem> system,
         Camera* camera,
         IDevicePluginResourceClaims* claims,
-        CameraSourceController::InitialTargetsPolicy initialTargetsPolicy,
         DeviceImageRejectionSink imageRejectionSink,
         DeviceRangeRejectionSink rangeRejectionSink)
         : _system(std::move(system)), _camera(camera),
           _controller(std::make_unique<CameraSourceController>(
-              _camera, claims, &_claim, nullptr, initialTargetsPolicy,
+              _camera, claims, &_claim, nullptr,
+              CameraSourceController::InitialTargetsPolicy::WaitForInitialDiscovery,
               imageRejectionSink, rangeRejectionSink))
     {
         std::weak_ptr<CameraPluginTitleState> titleState = _titleState;
@@ -155,7 +156,6 @@ public:
                     if (errorMessage) *errorMessage = QStringLiteral("Camera discovery was cancelled.");
                     return false;
                 }
-                _discoverySessionPending = true;
             }
             return true;
         } catch (const std::exception& error) {
@@ -167,36 +167,62 @@ public:
         }
     }
 
+    DeviceConnectionResult requestDeviceTargets(
+        DeviceTargetCatalogMode mode, IDeviceConnectionControl::TargetsCompletion completion) override
+    {
+        if (!completion) return {DeviceConnectionError::InvalidArgument, "Completion is required."};
+        const auto system = cameraSystem();
+        if (!system) return {DeviceConnectionError::Unavailable, "Camera plugin is shutting down."};
+        if (mode == DeviceTargetCatalogMode::Preflight) {
+            // The retained startup scan may still be running; copy whatever it has published.
+            DeviceConnectionTargets copied;
+            try {
+                copied = CameraSourceController::catalogFromDevices(system->deviceCatalog(false));
+            } catch (const std::exception& error) {
+                copied.result = {DeviceConnectionError::BackendFailure, error.what()};
+            }
+            try { completion(std::move(copied)); } catch (...) {}
+            return {};
+        }
+        // A complete read waits for the terminal startup catalog, so it runs off the owner thread.
+        std::lock_guard<std::mutex> lock(_catalogMutex);
+        if (_catalogThread.joinable()) _catalogThread.join();
+        _catalogCancelled.store(false, std::memory_order_release);
+        _catalogThread = std::thread([this, system, completion = std::move(completion)] {
+            DeviceConnectionTargets copied;
+            try {
+                copied = CameraSourceController::catalogFromDiscovery(system->awaitInitialDiscoveryForTarget(
+                    CompleteCatalogWait, [this] { return _catalogCancelled.load(std::memory_order_acquire); }));
+            } catch (const std::exception& error) {
+                copied.result = {DeviceConnectionError::BackendFailure, error.what()};
+            } catch (...) {
+                copied.result = {DeviceConnectionError::BackendFailure, "The camera discovery authority failed."};
+            }
+            try { completion(std::move(copied)); } catch (...) {}
+        });
+        return {};
+    }
+
     std::unique_ptr<IDevicePluginSession> createSession(
         const QVariantMap& sessionOptions, QString* errorMessage) override
     {
+        Q_UNUSED(sessionOptions)
         try {
             const auto system = cameraSystem();
             if (!system) {
                 if (errorMessage) *errorMessage = QStringLiteral("Camera plugin is shutting down.");
                 return {};
             }
-            // A fresh worker can create a session without a prepared discovery session.
+            // A fresh worker can create a session without a prior discovery.
             // The process-shared scan starts only once.
             system->startInitialDiscovery(StartupDiscoveryWindow);
-            bool firstTargetsRequestIsWorkerSnapshot = false;
-            {
-                std::lock_guard<std::mutex> lock(_systemMutex);
-                firstTargetsRequestIsWorkerSnapshot = _discoverySessionPending;
-                _discoverySessionPending = false;
-            }
-            const bool resolveAgainstTerminalCatalog = sessionOptions.value(
-                QStringLiteral("targetResolution")).toBool();
-            const auto initialTargetsPolicy = CameraSourceController::resolveInitialTargetsPolicy(
-                firstTargetsRequestIsWorkerSnapshot, resolveAgainstTerminalCatalog);
             Camera* camera = system->addCamera();
             if (!camera) {
                 if (errorMessage) *errorMessage = QStringLiteral("No Basler camera was detected.");
                 return {};
             }
             return std::make_unique<CameraPluginSession>(system, camera,
-                _claims.load(std::memory_order_acquire), initialTargetsPolicy,
-                _imageRejectionSink, _rangeRejectionSink);
+                _claims.load(std::memory_order_acquire), _imageRejectionSink, _rangeRejectionSink);
         } catch (const std::exception& error) {
             if (errorMessage) *errorMessage = QString::fromLocal8Bit(error.what());
             return {};
@@ -227,13 +253,18 @@ public:
         {
             std::lock_guard<std::mutex> lock(_systemMutex);
             _shuttingDown = true;
-            _discoverySessionPending = false;
             system = std::move(_system);
         }
+        // A pending complete catalog read completes (cancelled) before the system is released.
+        _catalogCancelled.store(true, std::memory_order_release);
+        if (system) system->wakeInitialDiscoveryWaiters();
+        std::lock_guard<std::mutex> lock(_catalogMutex);
+        if (_catalogThread.joinable()) _catalogThread.join();
     }
 
 private:
     static constexpr auto StartupDiscoveryWindow = std::chrono::seconds{60};
+    static constexpr auto CompleteCatalogWait = std::chrono::seconds{65};
 
     std::shared_ptr<CameraSystem> cameraSystem()
     {
@@ -247,7 +278,9 @@ private:
 
     std::mutex _systemMutex;
     std::shared_ptr<CameraSystem> _system;
-    bool _discoverySessionPending = false;
+    std::mutex _catalogMutex;
+    std::thread _catalogThread;
+    std::atomic<bool> _catalogCancelled{false};
     std::atomic<IDevicePluginResourceClaims*> _claims{nullptr};
     DeviceImageRejectionSink _imageRejectionSink = nullptr;
     DeviceRangeRejectionSink _rangeRejectionSink = nullptr;

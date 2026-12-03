@@ -1140,14 +1140,24 @@ DeviceConnectionResult CameraSourceController::scheduleConnectionWork(std::funct
     return {connectionError(admitted.error), admitted.message};
 }
 
-CameraSourceController::InitialTargetsPolicy CameraSourceController::resolveInitialTargetsPolicy(
-    bool discoverySessionPending, bool targetResolution)
-{
-    // A target resolution ask must never resolve an absent id from the prompt preflight snapshot
-    // while the startup scan is still running.
-    return (discoverySessionPending && !targetResolution)
-        ? InitialTargetsPolicy::WorkerPreflightThenWait
-        : InitialTargetsPolicy::WaitForInitialDiscovery;
+DeviceConnectionTargets CameraSourceController::catalogFromDevices(const std::vector<CameraDeviceDescriptor>& devices) {
+    DeviceConnectionTargets copied;
+    copied.targets.reserve(devices.size());
+    for (const auto& item : devices) copied.targets.push_back({item.id, item.displayName, {}});
+    return copied;
+}
+
+DeviceConnectionTargets CameraSourceController::catalogFromDiscovery(const CameraInitialDiscoveryAwait& awaited) {
+    if (awaited.wait == CameraInitialDiscoveryWait::TimedOut) {
+        return {{DeviceConnectionError::Timeout, awaited.error}, {}};
+    }
+    if (awaited.wait == CameraInitialDiscoveryWait::Cancelled) {
+        return {{DeviceConnectionError::Unavailable, awaited.error}, {}};
+    }
+    if (awaited.wait == CameraInitialDiscoveryWait::Failed) {
+        return {{DeviceConnectionError::BackendFailure, awaited.error}, {}};
+    }
+    return catalogFromDevices(awaited.catalog);
 }
 
 DeviceConnectionResult CameraSourceController::catalogWork(bool refresh, TargetsCompletion completion,
@@ -1165,18 +1175,10 @@ DeviceConnectionResult CameraSourceController::catalogWork(bool refresh, Targets
             const auto awaited = _camera->awaitInitialDiscoveryForTarget(std::chrono::seconds{65}, [this] {
                 return _parameterClosing.load(std::memory_order_acquire);
             });
-            if (awaited.wait == CameraInitialDiscoveryWait::TimedOut) {
-                copied.result = {DeviceConnectionError::Timeout, awaited.error};
-            } else if (awaited.wait == CameraInitialDiscoveryWait::Cancelled) {
-                copied.result = {DeviceConnectionError::Unavailable, awaited.error};
-            } else if (awaited.wait == CameraInitialDiscoveryWait::Failed) {
-                copied.result = {DeviceConnectionError::BackendFailure, awaited.error};
-            } else {
+            copied = catalogFromDiscovery(awaited);
+            if (copied.result.error == DeviceConnectionError::None) {
                 QStringList labels;
-                for (const auto& item : awaited.catalog) {
-                    copied.targets.push_back({item.id, item.displayName, {}});
-                    labels.append(QString::fromStdString(item.displayName));
-                }
+                for (const auto& item : awaited.catalog) labels.append(QString::fromStdString(item.displayName));
                 emit deviceCatalogChanged(labels);
             }
             try { completion(std::move(copied)); } catch (...) {}
@@ -1206,13 +1208,8 @@ DeviceConnectionResult CameraSourceController::catalogWork(bool refresh, Targets
 }
 
 DeviceConnectionResult CameraSourceController::requestConnectionTargets(TargetsCompletion completion) {
-    bool waitForInitialDiscovery = false;
-    if (_initialTargetsPolicy == InitialTargetsPolicy::WorkerPreflightThenWait) {
-        _initialTargetsPolicy = InitialTargetsPolicy::WaitForInitialDiscovery;
-    } else if (_initialTargetsPolicy == InitialTargetsPolicy::WaitForInitialDiscovery) {
-        waitForInitialDiscovery = true;
-    }
-    return catalogWork(false, std::move(completion), waitForInitialDiscovery);
+    return catalogWork(false, std::move(completion),
+        _initialTargetsPolicy == InitialTargetsPolicy::WaitForInitialDiscovery);
 }
 
 DeviceConnectionResult CameraSourceController::requestDiscover(TargetsCompletion completion) {

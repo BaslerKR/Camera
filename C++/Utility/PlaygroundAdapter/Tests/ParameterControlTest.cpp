@@ -447,12 +447,28 @@ private slots:
         _system = std::make_unique<CameraSystem>();
     }
     void cleanupTestCase() { _system.reset(); }
-    void targetResolutionSessionOptionSelectsTerminalWait() {
-        using Policy = CameraSourceController::InitialTargetsPolicy;
-        QCOMPARE(CameraSourceController::resolveInitialTargetsPolicy(false, false), Policy::WaitForInitialDiscovery);
-        QCOMPARE(CameraSourceController::resolveInitialTargetsPolicy(true, false), Policy::WorkerPreflightThenWait);
-        QCOMPARE(CameraSourceController::resolveInitialTargetsPolicy(true, true), Policy::WaitForInitialDiscovery);
-        QCOMPARE(CameraSourceController::resolveInitialTargetsPolicy(false, true), Policy::WaitForInitialDiscovery);
+    void catalogFromDiscoveryMapsEveryWaitOutcome() {
+        const auto outcome = [](CameraInitialDiscoveryWait wait, std::vector<CameraDeviceDescriptor> catalog = {}) {
+            CameraInitialDiscoveryAwait awaited;
+            awaited.wait = wait;
+            awaited.error = "reason";
+            awaited.catalog = std::move(catalog);
+            return CameraSourceController::catalogFromDiscovery(awaited);
+        };
+        QCOMPARE(outcome(CameraInitialDiscoveryWait::TimedOut).result.error, DeviceConnectionError::Timeout);
+        QCOMPARE(outcome(CameraInitialDiscoveryWait::Cancelled).result.error, DeviceConnectionError::Unavailable);
+        QCOMPARE(outcome(CameraInitialDiscoveryWait::Failed).result.error, DeviceConnectionError::BackendFailure);
+        // An authoritative empty catalog is a successful, empty result so the Host may resolve NotFound.
+        const auto empty = outcome(CameraInitialDiscoveryWait::Published);
+        QCOMPARE(empty.result.error, DeviceConnectionError::None);
+        QVERIFY(empty.targets.empty());
+        CameraDeviceDescriptor device;
+        device.id = "camera-id";
+        device.displayName = "Camera name";
+        const auto published = outcome(CameraInitialDiscoveryWait::Published, {device});
+        QCOMPARE(published.targets.size(), std::size_t(1));
+        QCOMPARE(published.targets.front().targetId, std::string("camera-id"));
+        QCOMPARE(published.targets.front().displayName, std::string("Camera name"));
     }
     void targetResolutionReportsDeadlineAsTimeout() {
         // The scan stays running between its fast, empty enumerations. A caller budget that
@@ -803,7 +819,7 @@ private slots:
         QVERIFY(targets.empty());
         QCOMPARE(enumerationCalls.load(), 1);
     }
-    void workerPreflightReturnsSnapshotThenUserTargetsWait() {
+    void preflightSnapshotIsImmediateThenSessionTargetsWait() {
         std::promise<void> delayedEnumerationStarted;
         auto delayedStarted = delayedEnumerationStarted.get_future();
         std::promise<void> releaseEnumeration;
@@ -826,7 +842,7 @@ private slots:
         });
         auto* camera = system.addCamera(); QVERIFY(camera);
         CameraSourceController controller(camera, nullptr, nullptr, nullptr,
-            CameraSourceController::InitialTargetsPolicy::WorkerPreflightThenWait);
+            CameraSourceController::InitialTargetsPolicy::WaitForInitialDiscovery);
         auto* connection = qobject_cast<IDeviceConnectionControl*>(&controller); QVERIFY(connection);
         system.startInitialDiscovery(std::chrono::seconds{3});
         const bool discoveryPending = delayedStarted.wait_for(std::chrono::seconds(2)) == std::future_status::ready;
@@ -835,24 +851,9 @@ private slots:
             QFAIL("Startup discovery did not reach the delayed fake transport enumeration.");
         }
 
-        auto preflightPromise = std::make_shared<std::promise<DeviceConnectionTargets>>();
-        auto preflightFuture = preflightPromise->get_future();
-        const auto preflightAdmission = connection->requestConnectionTargets(
-            [preflightPromise](DeviceConnectionTargets targets) {
-                preflightPromise->set_value(std::move(targets));
-            });
-        if (preflightAdmission.error != DeviceConnectionError::None) {
-            releaseEnumeration.set_value();
-            QCOMPARE(preflightAdmission.error, DeviceConnectionError::None);
-            return;
-        }
-        const bool preflightReturned = preflightFuture.wait_for(std::chrono::seconds(2))
-            == std::future_status::ready;
-        if (!preflightReturned) {
-            releaseEnumeration.set_value();
-            QFAIL("The discovery-only target snapshot waited for the running scan.");
-        }
-        const auto preflightTargets = preflightFuture.get();
+        // The package-level preflight copies the published catalog at once, without waiting for
+        // the running scan; the session's own target read waits for it.
+        const auto preflightTargets = CameraSourceController::catalogFromDevices(system.deviceCatalog(false));
 
         auto targetsPromise = std::make_shared<std::promise<DeviceConnectionTargets>>();
         auto targetsFuture = targetsPromise->get_future();
