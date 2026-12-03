@@ -930,9 +930,16 @@ private slots:
             device.SetFullName(targetId.c_str());
             devices.push_back(device);
         });
+        // Every exit, including a failed QCOMPARE or QVERIFY, releases the blocked fake enumeration
+        // before `system` joins its scan thread, so a regression fails at once instead of hanging.
+        struct ReleaseScan {
+            std::promise<void>& promise;
+            bool released = false;
+            void now() { if (!released) { released = true; promise.set_value(); } }
+            ~ReleaseScan() { now(); }
+        } releaseScan{releaseEnumeration};
         system.startInitialDiscovery(std::chrono::seconds{3});
         if (delayedStarted.wait_for(std::chrono::seconds(2)) != std::future_status::ready) {
-            releaseEnumeration.set_value();
             QFAIL("Startup discovery did not reach the delayed fake transport enumeration.");
         }
 
@@ -951,7 +958,7 @@ private slots:
         });
         const bool returnedWhileScanRuns = pending.wait_for(std::chrono::milliseconds{150})
             == std::future_status::ready;
-        releaseEnumeration.set_value();
+        releaseScan.now();
         const bool completed = pending.wait_for(std::chrono::seconds{3}) == std::future_status::ready;
         QVERIFY(!returnedWhileScanRuns);
         QVERIFY(completed);
