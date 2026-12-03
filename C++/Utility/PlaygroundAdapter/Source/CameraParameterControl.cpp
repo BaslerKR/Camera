@@ -133,7 +133,8 @@ bool cameraUserFacingFeature(GenApi::INode* node) {
     // carries it, and the shared rule keeps an unavailable control visible and disabled. Hiding
     // here would make a selector-gated feature vanish and reappear as the selector changed.
     // `NI` follows the same rule as `NA`: a not-implemented feature under an available category
-    // stays user-facing. An unavailable enclosing category still hides its descendants.
+    // stays user-facing. An unavailable direct parent category hides the feature; availability
+    // is not walked further up the category tree.
     if (node->GetAccessMode() == GenApi::WO && type != GenApi::intfICommand) return false;
     GenApi::NodeList_t parents;
     node->GetParents(parents);

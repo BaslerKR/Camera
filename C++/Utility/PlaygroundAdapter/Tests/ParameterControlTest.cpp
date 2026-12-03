@@ -28,6 +28,18 @@ struct ScanReleaseGuard {
     ~ScanReleaseGuard() { if (release) release(); }
 };
 
+/** @brief Closes and removes a test camera after the controller in an inner scope is destroyed. */
+struct CameraCleanupGuard {
+    CameraSystem& system;
+    Camera* camera = nullptr;
+    ~CameraCleanupGuard()
+    {
+        if (!camera) return;
+        camera->close();
+        system.removeCamera(camera);
+    }
+};
+
 /** @brief One host-side claim handle whose release updates a test registry. */
 class TestClaimHandle final : public IDevicePluginResourceClaim {
 public:
@@ -1462,7 +1474,7 @@ private slots:
         // `NI` is not folded into visibility: a not-implemented feature under an available
         // category stays user-facing, just like a temporarily unavailable (`NA`) feature.
         QVERIFY(cameraUserFacingFeature(notImplemented));
-        // An unavailable enclosing category hides its descendants.
+        // An unavailable direct parent category hides the feature.
         QVERIFY(!cameraUserFacingFeature(blockedValue));
         // Selector-gated availability (`pIsAvailable` via Gate): NA -> RW -> NA keeps the
         // feature user-facing while `IsAvailable` follows the selector.
@@ -1484,6 +1496,7 @@ private slots:
         const auto emulator = findEmulator(system);
         if (emulator.empty()) QSKIP("The pylon camera emulator is not installed.");
         auto* camera = system.addCamera(); QVERIFY(camera);
+        const CameraCleanupGuard cleanup{system, camera};
         {
             CameraSourceController controller(camera);
             QVERIFY(camera->open(emulator));
@@ -1558,9 +1571,7 @@ private slots:
             QVERIFY(!afterNaAgain->integerMinimum);
             QVERIFY(!afterNaAgain->integerMaximum);
             QVERIFY(!afterNaAgain->integerIncrement);
-            camera->close();
         }
-        system.removeCamera(camera);
     }
     void parameterTreeCarriesGenApiStructure() {
         qputenv("PYLON_CAMEMU", "1");
