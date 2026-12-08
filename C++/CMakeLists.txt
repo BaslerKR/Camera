@@ -495,7 +495,7 @@ if(CAMERA_BUILD_PLAYGROUND_PLUGIN)
         # camera. The cases run as three CTest entries over disjoint slot lists, each well inside the
         # timeout (about 160 s, 107 s and 160 s from the measured 26 s per emulator case). initTestCase and cleanupTestCase run in
         # every entry. The union of the lists must equal every slot of the test class: the check below
-        # fails the configure when a slot is missing from, or listed twice in, the entries.
+        # runs the built QtTest executable before any group so source formatting cannot hide a slot.
         set(CAMERA_PARAMETER_CONTROL_TESTS_TARGETS_AND_CONNECTIONS
             catalogFromDiscoveryMapsEveryWaitOutcome
             targetResolutionReportsDeadlineAsTimeout
@@ -530,39 +530,31 @@ if(CAMERA_BUILD_PLAYGROUND_PLUGIN)
             newSubscriptionDuringACancelledReadStillGetsItsSnapshot
             emulatedSingleAndLiveFollowAcquisitionMode
         )
-        set(_parameter_control_source
-            "${CMAKE_CURRENT_SOURCE_DIR}/Utility/PlaygroundAdapter/Tests/ParameterControlTest.cpp")
-        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_parameter_control_source}")
-        file(READ "${_parameter_control_source}" _parameter_control_text)
-        # Every slot is declared on one line at class-member indentation: "    void name() {".
-        string(REGEX MATCHALL "\n    void [A-Za-z0-9_]+\\(\\) \\{" _parameter_control_declared
-            "${_parameter_control_text}")
-        set(_parameter_control_slots)
-        foreach(_declaration IN LISTS _parameter_control_declared)
-            string(REGEX REPLACE "^\n    void ([A-Za-z0-9_]+)\\(\\) \\{$" "\\1" _slot "${_declaration}")
-            if(NOT _slot STREQUAL "initTestCase" AND NOT _slot STREQUAL "cleanupTestCase")
-                list(APPEND _parameter_control_slots "${_slot}")
-            endif()
-        endforeach()
         set(_parameter_control_assigned
             ${CAMERA_PARAMETER_CONTROL_TESTS_TARGETS_AND_CONNECTIONS}
             ${CAMERA_PARAMETER_CONTROL_TESTS_PARAMETERS}
             ${CAMERA_PARAMETER_CONTROL_TESTS_ACQUISITION_AND_CANCELLATION})
-        if(NOT _parameter_control_slots)
-            message(FATAL_ERROR "No slot was found in ParameterControlTest.cpp; update the slot check.")
-        endif()
-        list(SORT _parameter_control_slots)
-        list(SORT _parameter_control_assigned)
-        if(NOT _parameter_control_slots STREQUAL _parameter_control_assigned)
-            message(FATAL_ERROR
-                "The camera_parameter_control_test entries must cover every slot of ParameterControlTest.cpp "
-                "exactly once.\nDeclared: ${_parameter_control_slots}\nAssigned: ${_parameter_control_assigned}")
-        endif()
+        set(_parameter_control_test_environment "PYLON_CAMEMU=1;QT_QPA_PLATFORM=offscreen")
+        add_test(NAME camera_parameter_control_test_inventory
+            COMMAND "${CMAKE_COMMAND}"
+                "-DTEST_EXECUTABLE=$<TARGET_FILE:camera_parameter_control_test>"
+                "-DEXPECTED_FUNCTIONS=${_parameter_control_assigned}"
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/Utility/PlaygroundAdapter/Tests/VerifyQtTestFunctions.cmake")
+        set_tests_properties(camera_parameter_control_test_inventory PROPERTIES
+            ENVIRONMENT "${_parameter_control_test_environment}"
+            FIXTURES_SETUP camera_parameter_control_inventory
+            TIMEOUT 30
+        )
         function(camera_add_parameter_control_test entry)
+            # QtTest can emit its normal text plus a separate per-case timed report.
+            # Distinct config/group names avoid collisions during parallel CTest.
             add_test(NAME camera_parameter_control_test_${entry}
-                COMMAND camera_parameter_control_test ${ARGN})
+                COMMAND camera_parameter_control_test ${ARGN}
+                    -o -,txt
+                    -o "${CMAKE_CURRENT_BINARY_DIR}/camera-parameter-${entry}-$<CONFIG>.junit.xml,junitxml")
             set_tests_properties(camera_parameter_control_test_${entry} PROPERTIES
-                ENVIRONMENT "PYLON_CAMEMU=1;QT_QPA_PLATFORM=offscreen"
+                ENVIRONMENT "${_parameter_control_test_environment}"
+                FIXTURES_REQUIRED camera_parameter_control_inventory
                 TIMEOUT 360
             )
         endfunction()
