@@ -1065,11 +1065,33 @@ private slots:
         for (const auto& target : catalog.targets)
             if (std::string(system.getCameraInfo(target.displayName).GetDeviceClass().c_str()) == "BaslerCamEmu") { emulatorId = target.targetId; break; }
         if (emulatorId.empty()) QSKIP("The pylon camera emulator is not installed.");
+        // A failed SDK command reports its trimmed detail, or the generic text when none arrived.
+        const auto detailed = controller.connectionOutcome(CameraConnectionOutcome::Failed,
+            camera->connectionState(), " \t SDK detail\r\n");
+        QCOMPARE(detailed.error, DeviceConnectionError::BackendFailure);
+        QCOMPARE(detailed.effect, DeviceConnectionEffect::Unknown);
+        QCOMPARE(detailed.message, std::string("SDK detail"));
+        const auto generic = controller.connectionOutcome(CameraConnectionOutcome::Failed,
+            camera->connectionState(), " \t\r\n");
+        QCOMPARE(generic.error, DeviceConnectionError::BackendFailure);
+        QCOMPARE(generic.message,
+            std::string("The SDK connection command failed; accepted effects may have occurred."));
         const auto state = [&] { return run([&](auto done) { return connection->requestConnectionState(done); }); };
         const auto connect = [&](std::string id) { return run([&](auto done) { return connection->requestConnect(id, done); }); };
         const auto disconnect = [&](std::string id) { return run([&](auto done) { return connection->requestDisconnect(id, done); }); };
         const auto initial = state(); QVERIFY(initial.state && !initial.state->connected);
         QCOMPARE(connect("missing").error, DeviceConnectionError::NotFound);
+        // Real openLocked failure populates errorOut without cleanupFailedOpen overwriting it,
+        // and controlConnection clears stale errorOut before returning a non-Failed outcome.
+        std::string openError = "stale";
+        QVERIFY(!camera->open("missing-exact-camera", &openError));
+        QVERIFY(openError.find("missing-exact-camera") != std::string::npos);
+        CameraConnectionState controlState = camera->connectionState();
+        std::string staleError = "stale";
+        QCOMPARE(camera->controlConnection(true, "missing-exact-camera", controlState.generation,
+            &controlState, &staleError), CameraConnectionOutcome::NotFound);
+        QVERIFY(staleError.empty());
+
         auto connected = connect(emulatorId); QCOMPARE(connected.error, DeviceConnectionError::None);
         QVERIFY(connected.state->connected); QCOMPARE(connected.state->targetId, emulatorId);
         const auto first = connected.state->connectionId; QVERIFY(!first.empty());

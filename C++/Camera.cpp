@@ -299,12 +299,13 @@ void Camera::clearStatusCallbacks()
     clearCallbacks(_statusMutex, _statusObservers);
 }
 
-bool Camera::open(const string& cameraName){
+bool Camera::open(const string& cameraName, std::string* errorOut){
+    if (errorOut) errorOut->clear();
     std::lock_guard<std::mutex> featureLifecycle(_featureLifecycleMutex);
-    return openLocked(cameraName);
+    return openLocked(cameraName, false, errorOut);
 }
 
-bool Camera::openLocked(const string& cameraName, bool exactIdentity){
+bool Camera::openLocked(const string& cameraName, bool exactIdentity, std::string* errorOut){
     const auto cleanupFailedOpen = [this]{
         try{
             requestStop();
@@ -349,9 +350,14 @@ bool Camera::openLocked(const string& cameraName, bool exactIdentity){
         registerNodeEventHandlers();
         return true;
     }catch(const GenericException &e){
+        if (errorOut) *errorOut = e.GetDescription();
         CameraSystem::syslog(e.GetDescription(), true);
     }catch(const std::exception &e){
+        if (errorOut) *errorOut = e.what();
         CameraSystem::syslog(e.what(), true);
+    }catch(...){
+        if (errorOut) *errorOut = "Unknown exception while opening camera.";
+        CameraSystem::syslog("Unknown exception while opening camera.", true);
     }
     cleanupFailedOpen();
     return false;
@@ -369,7 +375,7 @@ void Camera::close(){
     closeLocked();
 }
 
-bool Camera::closeLocked(){
+bool Camera::closeLocked(std::string* errorOut){
     try{
         stopLocked();
         _deviceAvailable.store(false, std::memory_order_release);
@@ -387,9 +393,18 @@ bool Camera::closeLocked(){
             _currentCamera.DestroyDevice();
         }
         return true;
-    }catch(const GenericException &e){ CameraSystem::syslog(e.GetDescription(),true); }
-    catch(const std::exception &e){ CameraSystem::syslog(e.what(),true); }
-    catch(...){ CameraSystem::syslog("Unknown exception while closing camera", true); }
+    }catch(const GenericException &e){
+        if (errorOut) *errorOut = e.GetDescription();
+        CameraSystem::syslog(e.GetDescription(),true);
+    }
+    catch(const std::exception &e){
+        if (errorOut) *errorOut = e.what();
+        CameraSystem::syslog(e.what(),true);
+    }
+    catch(...){
+        if (errorOut) *errorOut = "Unknown exception while closing camera.";
+        CameraSystem::syslog("Unknown exception while closing camera", true);
+    }
     return false;
 }
 
@@ -423,7 +438,8 @@ CameraConnectionState Camera::connectionState() const {
 }
 
 CameraConnectionOutcome Camera::controlConnection(bool connect, const std::string& deviceId, std::uint64_t expectedGeneration,
-        CameraConnectionState* result) {
+        CameraConnectionState* result, std::string* errorOut) {
+    if (errorOut) errorOut->clear();
     std::unique_lock<std::mutex> lifecycle(_featureLifecycleMutex, std::try_to_lock);
     if (!lifecycle.owns_lock()) return CameraConnectionOutcome::Busy;
     if (_connectionGeneration.load(std::memory_order_acquire) != expectedGeneration) return CameraConnectionOutcome::Conflict;
@@ -432,7 +448,7 @@ CameraConnectionOutcome Camera::controlConnection(bool connect, const std::strin
         const auto targets = deviceCatalog(false);
         if (deviceId.empty() || std::none_of(targets.begin(), targets.end(), [&](const auto& target) { return target.id == deviceId; })) return CameraConnectionOutcome::NotFound;
     }
-    const bool ok = connect ? openLocked(deviceId, true) : closeLocked();
+    const bool ok = connect ? openLocked(deviceId, true, errorOut) : closeLocked(errorOut);
     if (result) *result = connectionState();
     return ok ? CameraConnectionOutcome::Success : CameraConnectionOutcome::Failed;
 }

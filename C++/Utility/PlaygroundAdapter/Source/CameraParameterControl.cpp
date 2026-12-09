@@ -1249,7 +1249,14 @@ DeviceConnectionResult CameraSourceController::requestConnectionState(IDeviceCon
 }
 
 /** @brief Maps lifecycle outcomes; only an SDK command failure leaves the effect uncertain. */
-DeviceConnectionResult CameraSourceController::connectionOutcome(CameraConnectionOutcome outcome, const CameraConnectionState& state) const {
+DeviceConnectionResult CameraSourceController::connectionOutcome(CameraConnectionOutcome outcome, const CameraConnectionState& state, std::string failureDetail) const {
+    const auto first = failureDetail.find_first_not_of(" \t\r\n");
+    if (first == std::string::npos) {
+        failureDetail.clear();
+    } else {
+        const auto last = failureDetail.find_last_not_of(" \t\r\n");
+        failureDetail = failureDetail.substr(first, last - first + 1);
+    }
     switch (outcome) {
     case CameraConnectionOutcome::Success: return {{}, {}, DeviceConnectionEffect::Applied, copiedConnectionState(state)};
     case CameraConnectionOutcome::Busy: return {DeviceConnectionError::Busy, "The existing lifecycle/feature authority is busy."};
@@ -1259,7 +1266,9 @@ DeviceConnectionResult CameraSourceController::connectionOutcome(CameraConnectio
     case CameraConnectionOutcome::NotFound: return {DeviceConnectionError::NotFound, "The exact target is absent from the module catalog."};
     case CameraConnectionOutcome::Failed: break;
     }
-    return {DeviceConnectionError::BackendFailure, "The SDK connection command failed; accepted effects may have occurred.",
+    return {DeviceConnectionError::BackendFailure,
+        !failureDetail.empty() ? std::move(failureDetail)
+            : std::string("The SDK connection command failed; accepted effects may have occurred."),
         DeviceConnectionEffect::Unknown, copiedConnectionState(state)};
 }
 
@@ -1289,15 +1298,16 @@ DeviceConnectionResult CameraSourceController::requestConnect(std::string target
             _claimKey = claimKey;
         }
         CameraConnectionOutcome outcome;
+        std::string failureDetail;
         {
             // Hold the observation barrier across the connection change so an in-progress
             // observation cannot refuse it; a second lifecycle call still gets its own Busy.
             std::lock_guard<std::mutex> observation(_featureObservationMutex);
-            outcome = _camera->controlConnection(true, targetId, state.generation, &state);
+            outcome = _camera->controlConnection(true, targetId, state.generation, &state, &failureDetail);
         }
         if (outcome != CameraConnectionOutcome::Success) releaseClaim();
         else publishSourceDescriptors();
-        return connectionOutcome(outcome, state);
+        return connectionOutcome(outcome, state, std::move(failureDetail));
     }, std::move(completion));
 }
 
@@ -1314,15 +1324,16 @@ DeviceConnectionResult CameraSourceController::requestDisconnect(std::string con
         }
         if (connectionIdFor(state) != connectionId) return {DeviceConnectionError::Conflict, "The connection changed; observe it again."};
         CameraConnectionOutcome outcome;
+        std::string failureDetail;
         {
             std::lock_guard<std::mutex> observation(_featureObservationMutex);
-            outcome = _camera->controlConnection(false, {}, state.generation, &state);
+            outcome = _camera->controlConnection(false, {}, state.generation, &state, &failureDetail);
         }
         if (outcome == CameraConnectionOutcome::Success) {
             releaseClaim();
             publishSourceDescriptors();
         }
-        return connectionOutcome(outcome, state);
+        return connectionOutcome(outcome, state, std::move(failureDetail));
     }, std::move(completion));
 }
 

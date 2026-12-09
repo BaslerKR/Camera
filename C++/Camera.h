@@ -94,7 +94,12 @@ public:
      */
     void clearStatusCallbacks();
 
-    bool open(const std::string& cameraName="");
+    /**
+     * @brief Opens a camera by friendly name or exact identity.
+     * @param cameraName Target friendly name, full name, or empty for the first accessible camera.
+     * @param errorOut When non-null, cleared on entry and filled with the SDK exception detail on failure.
+     */
+    bool open(const std::string& cameraName="", std::string* errorOut = nullptr);
     bool isOpened() const;
     void close();
     std::string getConnectedCameraName() const;
@@ -112,9 +117,12 @@ public:
     std::string deviceSerialNumber(const std::string& deviceId) const;
     /** @brief Copies logical connection state and its reconnect generation. */
     CameraConnectionState connectionState() const;
-    /** @brief Admits exact target connect/disconnect without waiting or silently switching a live connection. */
+    /**
+     * @brief Admits exact target connect/disconnect without waiting or silently switching a live connection.
+     * @param errorOut When non-null, cleared on entry and filled with the SDK exception detail on failure.
+     */
     CameraConnectionOutcome controlConnection(bool connect, const std::string& deviceId, std::uint64_t expectedGeneration,
-        CameraConnectionState* result);
+        CameraConnectionState* result, std::string* errorOut = nullptr);
 
     using GrabCallback = std::function<void(const CPylonImage&, size_t frame)>;
     /** @brief Receives the delivered frame count after one grab worker ends. */
@@ -220,9 +228,9 @@ private:
     std::string _connectedCameraName;
     std::string _connectedDeviceId;
     /** @brief Shares SDK setup behind the existing lifecycle lock. */
-    bool openLocked(const std::string& cameraName, bool exactIdentity = false);
+    bool openLocked(const std::string& cameraName, bool exactIdentity = false, std::string* errorOut = nullptr);
     /** @brief Shares SDK teardown and reports failure behind the existing lifecycle lock. */
-    bool closeLocked();
+    bool closeLocked(std::string* errorOut = nullptr);
     /** @brief Stops acquisition without re-observing features; the caller holds the lifecycle lock. */
     void stopLocked();
     int _allottedNumber = 0;

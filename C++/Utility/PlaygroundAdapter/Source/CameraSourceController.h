@@ -235,7 +235,8 @@ private:
         IDeviceConnectionControl::Completion completion);
     DeviceConnectionResult catalogWork(bool refresh, TargetsCompletion completion,
         bool waitForInitialDiscovery);
-    DeviceConnectionResult connectionOutcome(CameraConnectionOutcome outcome, const CameraConnectionState& state) const;
+    DeviceConnectionResult connectionOutcome(CameraConnectionOutcome outcome, const CameraConnectionState& state,
+        std::string failureDetail = {}) const;
     /** @brief Records an applied mode change in the log and structured diagnostics. */
     void reportAcquisitionStart(const CameraAcquisitionStart& start, const char* action);
     /** @brief Maps and samples one observed 2D assembly failure on the producer thread. */
