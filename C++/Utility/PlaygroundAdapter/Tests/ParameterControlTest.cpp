@@ -318,6 +318,15 @@ std::string findEmulator(CameraSystem& system)
     return {};
 }
 
+void enumerateEmulators(Pylon::DeviceInfoList_t& devices)
+{
+    Pylon::DeviceInfoList_t filter;
+    Pylon::CDeviceInfo emulator;
+    emulator.SetDeviceClass("BaslerCamEmu");
+    filter.push_back(emulator);
+    Pylon::CTlFactory::GetInstance().EnumerateDevices(devices, filter);
+}
+
 /**
  * @brief Reports whether a normal delta flips any observed name's writability.
  * @note Snapshots reset the baseline; a resync snapshot never counts as a transition,
@@ -504,24 +513,22 @@ private slots:
         QVERIFY(awaited.catalog.empty());
     }
     void firstConnectionTargetsRequestUsesWorkerDiscoveryCatalog() {
-        std::string emulatorDisplayName;
-        {
-            CameraSystem probe;
-            emulatorDisplayName = findEmulator(probe);
-        }
-        if (emulatorDisplayName.empty()) QSKIP("The pylon camera emulator is not installed.");
-
-        CameraSystem system;
-        // This test directly refreshes its CameraSystem, then checks cached reads and explicit refresh.
-        const auto startupCatalog = system.deviceCatalog(true);
         std::string expectedEmulatorId;
-        for (const auto& item : startupCatalog) {
-            if (item.displayName == emulatorDisplayName) {
-                expectedEmulatorId = item.id;
-                break;
-            }
+        {
+            // Independent oracle: locate the emulator without repeating the broad production scan.
+            CameraSystem probe(enumerateEmulators);
+            const auto emulators = probe.deviceCatalog(true);
+            if (emulators.empty()) QSKIP("The pylon camera emulator is not installed.");
+            expectedEmulatorId = emulators.front().id;
         }
         QVERIFY(!expectedEmulatorId.empty());
+
+        // Keep the real unfiltered discovery authority under test, including explicit refresh.
+        CameraSystem system;
+        const auto startupCatalog = system.deviceCatalog(true);
+        QVERIFY(std::any_of(startupCatalog.begin(), startupCatalog.end(), [&](const auto& item) {
+            return item.id == expectedEmulatorId;
+        }));
 
         auto* camera = system.addCamera(); QVERIFY(camera);
         CameraSourceController controller(camera);
@@ -1491,10 +1498,11 @@ private slots:
         QVERIFY(cameraUserFacingFeature(gated));
     }
     void unavailableUserFacingFeatureStaysVisibleThroughAccessTransitions() {
-        qputenv("PYLON_CAMEMU", "1");
-        auto& system = *_system;
-        const auto emulator = findEmulator(system);
-        if (emulator.empty()) QSKIP("The pylon camera emulator is not installed.");
+        // Discovery is not the behavior under test: select a real emulator, not a physical camera.
+        CameraSystem system(enumerateEmulators);
+        const auto emulators = system.getCameraList();
+        if (emulators.empty()) QSKIP("The pylon camera emulator is not installed.");
+        const auto& emulator = emulators.front();
         auto* camera = system.addCamera(); QVERIFY(camera);
         const CameraCleanupGuard cleanup{system, camera};
         {
@@ -1574,10 +1582,11 @@ private slots:
         }
     }
     void parameterTreeCarriesGenApiStructure() {
-        qputenv("PYLON_CAMEMU", "1");
-        auto& system = *_system;
-        const auto emulator = findEmulator(system);
-        if (emulator.empty()) QSKIP("The pylon camera emulator is not installed.");
+        // Discovery is not the behavior under test: select a real emulator, not a physical camera.
+        CameraSystem system(enumerateEmulators);
+        const auto emulators = system.getCameraList();
+        if (emulators.empty()) QSKIP("The pylon camera emulator is not installed.");
+        const auto& emulator = emulators.front();
         auto* camera = system.addCamera(); QVERIFY(camera);
         {
             CameraSourceController controller(camera);
@@ -1657,10 +1666,11 @@ private slots:
         system.removeCamera(camera);
     }
     void parameterChangesDeliverSnapshotDeltaAndWritability() {
-        qputenv("PYLON_CAMEMU", "1");
-        auto& system = *_system;
-        const auto emulator = findEmulator(system);
-        if (emulator.empty()) QSKIP("The pylon camera emulator is not installed.");
+        // Discovery is not the behavior under test: select a real emulator, not a physical camera.
+        CameraSystem system(enumerateEmulators);
+        const auto emulators = system.getCameraList();
+        if (emulators.empty()) QSKIP("The pylon camera emulator is not installed.");
+        const auto& emulator = emulators.front();
         auto* camera = system.addCamera(); QVERIFY(camera);
         {
             CameraSourceController controller(camera);
@@ -1792,10 +1802,11 @@ private slots:
         system.removeCamera(camera);
     }
     void parameterChangeOverflowResyncs() {
-        qputenv("PYLON_CAMEMU", "1");
-        auto& system = *_system;
-        const auto emulator = findEmulator(system);
-        if (emulator.empty()) QSKIP("The pylon camera emulator is not installed.");
+        // Discovery is not the behavior under test: select a real emulator, not a physical camera.
+        CameraSystem system(enumerateEmulators);
+        const auto emulators = system.getCameraList();
+        if (emulators.empty()) QSKIP("The pylon camera emulator is not installed.");
+        const auto& emulator = emulators.front();
         auto* camera = system.addCamera(); QVERIFY(camera);
         {
             CameraSourceController controller(camera);
