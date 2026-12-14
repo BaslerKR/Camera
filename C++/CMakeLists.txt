@@ -454,6 +454,8 @@ if(CAMERA_BUILD_PLAYGROUND_PLUGIN)
         AUTOMOC ON
         PLAYGROUND_PLUGIN_PACKAGE
             "${CMAKE_CURRENT_SOURCE_DIR}/Utility/PlaygroundAdapter/Package/Package.cmake"
+        PLAYGROUND_PLUGIN_PACKAGE_PAYLOAD_DIR
+            "${CMAKE_CURRENT_SOURCE_DIR}/Utility/PlaygroundAdapter/Package/Payload"
     )
     target_compile_features(CameraPlugin PRIVATE cxx_std_17)
     target_include_directories(CameraPlugin PRIVATE

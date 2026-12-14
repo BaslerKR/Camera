@@ -7,7 +7,7 @@ Camera is a C++17 acquisition library for Basler cameras supported by the pylon 
 - Discover and open pylon cameras through `CameraSystem`.
 - Receive 2D `CPylonImage` frames or multipart `CPylonDataContainer` payloads.
 - Configure Blaze, Stereo ace, and Stereo mini stream families from the connected device class.
-- Ship a widget-free Playground device package; the host's common device panel owns the session UI.
+- Ship a widget-free Playground device package whose contract-2 full-panel QML (`Utility/PlaygroundAdapter/Package/Payload/ui/DevicePanel.qml`, composed from Playground.UI) owns the session panel over the host `devicePanel` bridge; the host safety frame and native fallback panel stay host-owned.
 - Redirect module diagnostics through `CameraSystem::syslog()`.
 
 ## Requirements

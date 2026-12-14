@@ -1,5 +1,7 @@
 ## Unreleased
 
+- Ship the contract-2 full-panel QML (`ui/DevicePanel.qml`) composed from Playground.UI: target picker and lifecycle glyphs, scope tabs with the feature tree, declared actions and the counter status bar over the Host `devicePanel` bridge. Prompts, faults, failures and active operations stay in the Host safety frame; the native panel remains the fallback.
+
 - Propagate SDK open/close exception details from `Camera::open` and `Camera::controlConnection` through `CameraSourceController` connection results instead of discarding them to stderr; an empty detail still reports the generic SDK connection failure.
 
 - Cover selector-gated, parent-category, and `NI` visibility in the GenApi fixture, and assert that an emulator feature keeps its inventory identity and visibility while `available` and bounds follow `NA → RW → NA`.
