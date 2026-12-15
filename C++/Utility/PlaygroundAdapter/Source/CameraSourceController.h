@@ -257,6 +257,10 @@ private:
     /** @brief Releases the held device claim, if any. */
     void releaseClaim();
     void deregisterCallbacks();
+    /** @brief Resolves a supported remote node or fills the pre-effect refusal.
+     *  @note The returned node is borrowed; resolve and use it only inside Camera::accessFeatures. */
+    GenApi::INode* resolveParameterTarget(GenApi::INodeMap& map, std::uint64_t generation,
+        const DeviceParameterTarget& target, DeviceParameterResult& refusal) const;
     /** @brief Assigns observed revisions while holding the owning camera/node-map locks. */
     DeviceParameterDescriptor observeParameter(GenApi::INode* node, std::uint64_t generation);
     /** @brief Performs validation, SDK mutation and readback under the owning locks. */

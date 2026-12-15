@@ -321,18 +321,27 @@ DeviceParameterResult CameraSourceController::parameters(std::vector<DeviceParam
     catch (...) { return {DeviceParameterError::BackendFailure, "Unexpected SDK failure."}; }
 }
 
+GenApi::INode* CameraSourceController::resolveParameterTarget(GenApi::INodeMap& map, std::uint64_t generation,
+    const DeviceParameterTarget& target, DeviceParameterResult& refusal) const {
+    if (target.connectionId != _parameterInstance + ":" + std::to_string(generation)) {
+        refusal = {DeviceParameterError::Conflict, "Camera connection changed."};
+        return nullptr;
+    }
+    auto* node = target.scope == "remote" ? map.GetNode(target.name.c_str()) : nullptr;
+    if (!node) refusal = {DeviceParameterError::NotFound, "Parameter not found."};
+    else if (!supported(node)) refusal = {DeviceParameterError::Unsupported, "Unsupported parameter type."};
+    else return node;
+    return nullptr;
+}
+
 DeviceParameterResult CameraSourceController::readParameter(const DeviceParameterTarget& target) {
     DeviceParameterResult result;
     bool busy = false;
     try {
         std::lock_guard<std::mutex> observation(_featureObservationMutex);
         if (!_camera || !_camera->accessFeatures([&](GenApi::INodeMap& map, std::uint64_t generation) {
-            if (target.connectionId != _parameterInstance + ":" + std::to_string(generation)) {
-                result = {DeviceParameterError::Conflict, "Camera connection changed."}; return;
-            }
-            auto* node = target.scope == "remote" ? map.GetNode(target.name.c_str()) : nullptr;
-            if (!node) { result = {DeviceParameterError::NotFound, "Parameter not found."}; return; }
-            if (!supported(node)) { result = {DeviceParameterError::Unsupported, "Unsupported parameter type."}; return; }
+            auto* node = resolveParameterTarget(map, generation, target, result);
+            if (!node) return;
             auto state = observeParameter(node, generation);
             if (target.selectors != state.target.selectors) {
                 result = {DeviceParameterError::Conflict, "Selector context changed."}; return;
@@ -359,12 +368,8 @@ DeviceParameterResult CameraSourceController::changeParameter(const DeviceParame
     try {
         std::lock_guard<std::mutex> observation(_featureObservationMutex);
         if (!_camera || !_camera->accessFeatures([&](GenApi::INodeMap& map, std::uint64_t generation) {
-            if (target.connectionId != _parameterInstance + ":" + std::to_string(generation)) {
-                result = {DeviceParameterError::Conflict, "Camera connection changed."}; return;
-            }
-            auto* node = target.scope == "remote" ? map.GetNode(target.name.c_str()) : nullptr;
-            if (!node) { result = {DeviceParameterError::NotFound, "Parameter not found."}; return; }
-            if (!supported(node)) { result = {DeviceParameterError::Unsupported, "Unsupported parameter type."}; return; }
+            auto* node = resolveParameterTarget(map, generation, target, result);
+            if (!node) return;
             const auto state = observeParameter(node, generation);
             result.error = validateDeviceParameterWrite(state, target, value, revision);
             if (result.error != DeviceParameterError::None) { result.message = "Parameter validation failed before effects."; return; }

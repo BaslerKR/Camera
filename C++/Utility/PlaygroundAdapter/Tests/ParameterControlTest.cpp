@@ -1407,6 +1407,34 @@ private slots:
         QVERIFY(readFuture.get().descriptor.has_value());
         QCOMPARE(initial.kind, DeviceParameterKind::Integer);
         QVERIFY(initial.writable && initial.readable && initial.integerMinimum && initial.integerIncrement);
+        // A stale connection must be refused before looking at scope. A valid connection
+        // still cannot address a remote feature through a different scope or a category as a parameter.
+        const auto differentWidth = writableChange(initial);
+        QVERIFY(differentWidth);
+        const auto expectNoTarget = [&](const DeviceParameterTarget& target, DeviceParameterError error) {
+            for (const auto& result : {controller.readParameter(target),
+                     controller.writeParameter(target, differentWidth->value, {}),
+                     controller.executeParameter(target, {})}) {
+                QCOMPARE(result.error, error);
+                QCOMPARE(result.effect, DeviceParameterEffect::None);
+                QVERIFY(!result.descriptor);
+            }
+        };
+        auto wrongScope = initial.target;
+        wrongScope.scope = "transport";
+        expectNoTarget(wrongScope, DeviceParameterError::NotFound);
+        wrongScope.connectionId += ":stale";
+        expectNoTarget(wrongScope, DeviceParameterError::Conflict);
+
+        auto category = initial.target;
+        category.name = "Root";
+        expectNoTarget(category, DeviceParameterError::Unsupported);
+
+        const auto unchanged = controller.readParameter(initial.target);
+        QCOMPARE(unchanged.error, DeviceParameterError::None);
+        QVERIFY(unchanged.descriptor && unchanged.descriptor->value && initial.value);
+        QCOMPARE(std::get<std::int64_t>(*unchanged.descriptor->value), std::get<std::int64_t>(*initial.value));
+        QCOMPARE(unchanged.descriptor->revision, initial.revision);
         {
             std::promise<void> entered;
             auto enteredFuture = entered.get_future();

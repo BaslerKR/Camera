@@ -1,5 +1,7 @@
 ## Unreleased
 
+- Resolve exact Camera parameter targets in one path for reads, writes and commands. Connection, scope and node type checks are shared; operation-specific validation, effects and readback are unchanged.
+
 - Ship the contract-2 full-panel QML (`ui/DevicePanel.qml`) composed from Playground.UI: target picker and lifecycle glyphs, scope tabs with the feature tree, declared actions and the counter status bar over the Host `devicePanel` bridge. Prompts, faults, failures and active operations stay in the Host safety frame; the native panel remains the fallback.
 
 - Propagate SDK open/close exception details from `Camera::open` and `Camera::controlConnection` through `CameraSourceController` connection results instead of discarding them to stderr; an empty detail still reports the generic SDK connection failure.
