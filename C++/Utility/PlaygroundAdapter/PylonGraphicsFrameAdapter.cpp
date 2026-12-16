@@ -1,4 +1,5 @@
 #include "PylonGraphicsFrameAdapter.h"
+#include "PackedImageRows.h"
 
 #include "engine/detail/GraphicsWriteLayout.h"
 #include "graphics/data/GraphicsRangeFrameWriter.h"
@@ -621,9 +622,8 @@ struct StereoImagePlan
 {
     bool present = false;
     bool degenerate = false;
-    GraphicsImagePixelFormat format = GraphicsImagePixelFormat::Mono8;
     int width = 0, height = 0;
-    std::size_t rowBytes = 0U, stride = 0U;
+    std::size_t stride = 0U;
     GraphicsImageWriteLayout layout;
 };
 
@@ -664,7 +664,7 @@ struct StereoImagePlan
     if (!rowBytes || rowBytes > kIntMax || static_cast<std::size_t>(plan.height) > kSizeMax / rowBytes) {
         report.add(part, Reason::SizeLimitExceeded); return plan;
     }
-    plan.format = format; plan.width = static_cast<int>(imageWidth); plan.rowBytes = rowBytes;
+    plan.width = static_cast<int>(imageWidth);
     plan.stride = plan.degenerate ? rowBytes : stereoStride(part, rowBytes);
     if (!plan.degenerate) diagnoseStereoLayout(report, part, rowBytes, plan.stride, part.height);
     GraphicsImageWriterSource source;
@@ -678,19 +678,6 @@ struct StereoImagePlan
     return plan;
 }
 
-/** Copies what the SDK buffer holds, row by row, never past its end; the rest stays zero. */
-void copyStereoRows(std::uint8_t* target, const std::size_t rowBytes, const std::size_t rows,
-                    const CameraStereoPartView& part, const std::size_t stride) noexcept
-{
-    const auto* data = static_cast<const std::uint8_t*>(part.data);
-    for (std::size_t y = 0; y < rows; ++y) {
-        if (stride && y > kSizeMax / stride) break;
-        const auto offset = y * stride;
-        if (offset >= part.bytes) break;
-        std::memcpy(target + y * rowBytes, data + offset, (std::min)({rowBytes, stride, part.bytes - offset}));
-    }
-}
-
 [[nodiscard]] GraphicsResult<GraphicsImage> writeStereoImage(
     GraphicsFrameBuilder& builder, const CameraStereoPartView& part, const StereoImagePlan& plan,
     const std::uint64_t frameSequence)
@@ -698,8 +685,7 @@ void copyStereoRows(std::uint8_t* target, const std::size_t rowBytes, const std:
     auto reserved = builder.reserve<std::uint8_t>(plan.layout.bytes, plan.layout.alignment);
     if (!reserved) return reserved.error();
     auto region = std::move(reserved).value();
-    std::memset(region.data(), 0, region.size());
-    copyStereoRows(region.data(), plan.rowBytes, static_cast<std::size_t>(plan.height), part, plan.stride);
+    CameraAdapterDetail::copyPackedRows(region, plan.layout, part.data, part.bytes, plan.stride);
     GraphicsImage image;
     image.pixels = builder.seal(std::move(region));
     image.width = plan.width; image.height = plan.height;
@@ -1413,15 +1399,7 @@ std::optional<GraphicsFrame> PylonGraphicsFrameAdapter::convertImageViewFrame(
     auto reserved = builder.reserve<std::uint8_t>(plan.value().bytes, plan.value().alignment);
     if (!reserved) { if (storageError) *storageError = reserved.error(); return std::nullopt; }
     auto region = std::move(reserved).value();
-    std::memset(region.data(), 0, region.size());
-    const auto* input = static_cast<const std::uint8_t*>(part.data);
-    for (std::size_t y = 0; y < imageHeight; ++y) {
-        if (inputStride && y > (std::numeric_limits<std::size_t>::max)() / inputStride) break;
-        const auto offset = y * inputStride;
-        if (offset >= part.bytes) break;
-        const auto count = (std::min)({rowBytes, inputStride, part.bytes - offset});
-        std::memcpy(region.data() + y * rowBytes, input + offset, count);
-    }
+    CameraAdapterDetail::copyPackedRows(region, plan.value(), part.data, part.bytes, inputStride);
     GraphicsImage output;
     output.pixels = builder.seal(std::move(region)); output.width = layout.width; output.height = layout.height;
     output.stride = layout.stride; output.pixelFormat = format; output.bitsPerPixel = layout.bitsPerPixel;

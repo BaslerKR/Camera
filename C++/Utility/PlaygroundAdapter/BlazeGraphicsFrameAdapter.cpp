@@ -1,4 +1,5 @@
 #include "BlazeGraphicsFrameAdapter.h"
+#include "PackedImageRows.h"
 
 #include "graphics/data/GraphicsRangeFrameWriter.h"
 
@@ -474,16 +475,7 @@ std::optional<GraphicsFrame> buildBlazeFrame(
         auto reserved = builder.reserve<std::uint8_t>(imageLayout.bytes, imageLayout.alignment);
         if (!reserved) { if (storageError) *storageError = reserved.error(); return false; }
         auto region = std::move(reserved).value();
-        std::memset(region.data(), 0, region.size());
-        const auto rowBytes = static_cast<std::size_t>(imageLayout.strideBytes);
-        const auto stride = scalar.stride ? scalar.stride : rowBytes;
-        for (std::size_t y = 0; y < static_cast<std::size_t>(imageLayout.height); ++y) {
-            if (stride && y > (std::numeric_limits<std::size_t>::max)() / stride) break;
-            const auto offset = y * stride;
-            if (offset >= scalar.readableBytes) break;
-            std::memcpy(region.data() + y * rowBytes, scalar.data + offset,
-                        (std::min)({rowBytes, stride, scalar.readableBytes - offset}));
-        }
+        CameraAdapterDetail::copyPackedRows(region, imageLayout, scalar.data, scalar.readableBytes, scalar.stride);
         GraphicsImage image;
         image.pixels = builder.seal(std::move(region)); image.width = imageLayout.width; image.height = imageLayout.height;
         image.stride = imageLayout.strideBytes; image.pixelFormat = imageLayout.format;
