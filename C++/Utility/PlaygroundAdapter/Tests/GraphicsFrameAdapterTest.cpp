@@ -217,6 +217,67 @@ public:
 static_assert(std::is_const_v<std::remove_reference_t<decltype(*std::declval<GraphicsSpan<std::uint8_t>>().data())>>);
 static_assert(std::is_const_v<std::remove_reference_t<decltype(std::declval<GraphicsFrame>().ranges().front())>>);
 
+// Exercise the published companion image, not the independently decoded range channels.
+static void verifyCompanionRows(const PylonGraphicsFrameAdapter& pylon)
+{
+    using Reason = PylonRangeRejection::Reason;
+    const struct {
+        std::size_t stride, readable;
+        std::uint8_t expected[8];
+        std::optional<Reason> reason;
+    } cases[] = {
+        {6, 12, {1,2,3,4,7,8,9,10}, std::nullopt},
+        {3, 6,  {1,2,3,0,4,5,6,0}, Reason::StrideBelowMinimum},
+        {4, 7,  {1,2,3,4,5,6,7,0}, Reason::TruncatedData},
+        {4, 4,  {1,2,3,4,0,0,0,0}, Reason::TruncatedData}
+    };
+    const float xyz[] = {1,2,3, 4,5,6, 7,8,9, 10,11,12};
+    for (const auto& row : cases) {
+        for (bool stereo : {true, false}) {
+            std::uint8_t sdk[] = {1,2,3,4,5,6,7,8,9,10,11,12};
+            std::size_t reserves = 0;
+            TrackedContextSource storage(testContext([&](std::size_t bytes) {
+                ++reserves;
+                std::shared_ptr<std::uint8_t> block(new std::uint8_t[bytes], std::default_delete<std::uint8_t[]>());
+                std::memset(block.get(), 0xA5, bytes); // Missing bytes must not inherit old frame contents.
+                return block;
+            }));
+            PylonFrameAnomalies anomalies;
+            std::optional<GraphicsFrame> frame;
+            if (stereo) {
+                PylonScene3DProfile profile;
+                profile.family = PylonScene3DProfile::DeviceFamily::StereoMini;
+                profile.colorRegisteredToRange = true;
+                CameraStereoParts parts;
+                parts.range = {xyz, sizeof(xyz), 2, 2, sizeof(xyz) / 2, 0, Pylon::PixelType_Coord3D_ABC32f, 0, true, true};
+                parts.intensity = {sdk, row.readable, 2, 2, row.stride, 0, Pylon::PixelType_Mono16, 1, true, true};
+                frame = pylon.convertStereoParts(parts, {}, profile, storage, 301U, nullptr, nullptr, nullptr, &anomalies);
+            } else {
+                BlazeRangeSource source;
+                source.coordinates = reinterpret_cast<const std::uint8_t*>(xyz);
+                source.width = source.height = 2;
+                source.coordinateStride = sizeof(xyz) / 2;
+                source.coordinateReadableBytes = sizeof(xyz);
+                source.hasIntensity = true;
+                source.intensity = {sdk, row.stride, Pylon::PixelType_Mono16, row.readable, 2, 2, 1};
+                frame = BlazeGraphicsFrameAdapter{}.convertSource(source, {}, storage, 301U, nullptr, &anomalies);
+            }
+            std::memset(sdk, 0xEE, sizeof(sdk));
+            assert(frame && frame->hasRangeFrame() && frame->images().size() == 1U);
+            assert(storage.calls == 1U && reserves == 2U);
+            const auto& image = frame->images().front();
+            assert(image.descriptor.registration == GraphicsImageRegistration::RegisteredToRange);
+            assert(image.descriptor.registeredResourceId == frame->ranges().front().descriptor.id);
+            assert(image.payload.width == 2 && image.payload.height == 2 && image.payload.stride == 4);
+            assert(image.payload.pixelFormat == GraphicsImagePixelFormat::Mono16 && image.payload.frameSequence == 301U);
+            assert(image.payload.data() && image.payload.pixels.size() == sizeof(row.expected));
+            assert(std::memcmp(image.payload.data(), row.expected, sizeof(row.expected)) == 0);
+            assert(anomalies.count == (row.reason ? 1U : 0U));
+            if (row.reason) assert(anomalies.entries[0].reason == *row.reason && anomalies.entries[0].affectedPart == 1U);
+        }
+    }
+}
+
 int main()
 {
     Pylon::PylonAutoInitTerm autoInit;
@@ -234,6 +295,7 @@ int main()
     bytes[stride + 1U] = 4U;
 
     PylonGraphicsFrameAdapter adapter;
+    verifyCompanionRows(adapter);
     GraphicsFrameBuilder imageBuilder;
     const GraphicsImage image = adapter.convertGraphicsImage(source, imageBuilder, 42U);
     imageBuilder.addImage("image", image, "Image");
