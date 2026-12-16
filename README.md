@@ -16,7 +16,7 @@ Camera is a C++17 acquisition library for Basler cameras supported by the pylon 
 - A Basler pylon SDK supported by the target operating system. On macOS this is the SDK framework installed at `/Library/Frameworks/pylon.framework`; pylon Viewer's embedded framework is a runtime-only bundle and is not an SDK. The SDK and Viewer must come from the same pylon release so staged libraries match the build headers.
 - `PYLON_ROOT`, `PYLON_DEV_DIR`, or `pylon_DIR` when CMake cannot discover pylon automatically. On macOS every explicit hint (`pylon_cmake`, `pylon_ROOT`, `pylon_DIR`, `PYLON_ROOT`, `PYLON_DIR`, from CMake or the environment) must resolve to a framework with both `Headers/` and `pylon-targets.cmake`; an unresolved hint is a configure error that names the path instead of falling back to another install, and hints that disagree fail configuration.
 - The matching supplementary package and runtime producer for supported stereo 3D devices.
-- Qt Core and Concurrent only when the Playground device plugin is built; no Qt Widgets, Resources widget or OpenGL dependency.
+- Qt Core and Concurrent only when the Playground device plugin is built; no Qt Widgets, `Playground::UI` (DesignSystem) library or OpenGL dependency.
 
 ## Integration
 
@@ -117,6 +117,6 @@ generated package. Use a fresh build directory or explicitly update
 `PlaygroundPluginSDK_DIR` when selecting another SDK. This Release software
 gate does not establish physical-device, Debug or cross-platform acceptance.
 Set `CMAKE_BUILD_TYPE=Release` for a single-configuration generator. The staged
-package links no Qt Widgets, Resources widget/dialog library or OpenGL; check
+package links no Qt Widgets, `Playground::UI` (DesignSystem) library or OpenGL; check
 its binaries with `otool -L` on macOS, `readelf -d` on Linux or `dumpbin` on
 Windows.
