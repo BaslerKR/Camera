@@ -5,7 +5,6 @@
 set(PLAYGROUND_PLUGIN_ID "camera")
 set(PLAYGROUND_PLUGIN_VERSION "1.4.0")
 # Frame context transactions and the image writer require Core 0.7.0.
-set(PLAYGROUND_PLUGIN_MINIMUM_CORE_VERSION "0.7.0")
 set(PLAYGROUND_PLUGIN_DISPLAY_NAME "Camera")
 # Optional presentation metadata; consumers must export it to manifests/catalogs.
 set(PLAYGROUND_PLUGIN_SUBTITLE "Basler pylon")
